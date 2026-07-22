@@ -3,6 +3,7 @@ import { mkdtemp, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
+import { loadAccounts } from '../src/config.js';
 import { collectUsage, runCli } from '../src/index.js';
 
 async function fixture() {
@@ -71,4 +72,11 @@ test('collectUsage isolates bad credentials, network errors, and malformed provi
   assert.match(report.errors.find((error) => error.accountId === 'bad-credentials').message, /cannot read credentials/);
   assert.match(report.errors.find((error) => error.accountId === 'network').message, /socket closed/);
   assert.match(report.errors.find((error) => error.accountId === 'malformed').message, /no quota windows/);
+});
+
+test('loadAccounts rejects retired opencode provider', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'quota-pulse-provider-'));
+  const config = join(directory, 'accounts.json');
+  await writeFile(config, JSON.stringify({ accounts: [{ id: 'legacy', provider: 'opencode' }] }));
+  await assert.rejects(loadAccounts(config), /must be claude, codex, gemini, or antigravity/);
 });

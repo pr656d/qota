@@ -15,7 +15,7 @@ Commands:
 Options:
   --json               Print machine-readable JSON
   --config <path>      Accounts config, default ~/.podium/accounts.json
-  --provider <name>    Filter claude, codex, gemini, antigravity, or opencode
+  --provider <name>    Filter claude, codex, gemini, or antigravity
   --timeout <ms>       HTTP timeout, default 15000
   --interval <seconds> Poll cadence, default 60
   --output <path>      Poll output, default ~/.podium/usage.json

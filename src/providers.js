@@ -9,7 +9,6 @@ const DEFAULT_PATHS = {
   codex: join(homedir(), '.codex', 'auth.json'),
   gemini: join(homedir(), '.gemini', 'oauth_creds.json'),
   antigravity: join(homedir(), '.gemini', 'antigravity-cli', 'antigravity-oauth-token'),
-  opencode: join(homedir(), '.local', 'share', 'opencode', 'auth.json'),
 };
 
 const DEFAULT_ENDPOINTS = {
@@ -178,9 +177,6 @@ function snapshot(account, windows, raw) {
 }
 
 export async function fetchUsage(account, options = {}) {
-  if (account.provider === 'opencode') {
-    throw new ProviderError('opencode', 'no provider-level quota endpoint; OpenCode stores credentials for underlying providers, so configure and query that provider directly');
-  }
   const credentials = await loadCredentials(account);
   const token = tokenFor(account.provider, credentials);
   if (!token) throw new ProviderError(account.provider, 'access token missing from credentials');

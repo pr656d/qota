@@ -57,7 +57,6 @@ Without configuration, existing credentials are discovered here:
 - Codex: `~/.codex/auth.json`
 - Gemini: `~/.gemini/oauth_creds.json`
 - Antigravity: `~/.gemini/antigravity-cli/antigravity-oauth-token`
-- OpenCode: `~/.local/share/opencode/auth.json`
 
 Environment tokens work without any credential file:
 
@@ -99,7 +98,7 @@ Create `~/.podium/accounts.json`, or use `--config /path/to/accounts.json`:
 }
 ```
 
-Use `--provider claude`, `--provider codex`, `--provider gemini`, `--provider antigravity`, or `--provider opencode` to filter.
+Use `--provider claude`, `--provider codex`, `--provider gemini`, or `--provider antigravity` to filter.
 
 ### Antigravity
 
@@ -115,10 +114,6 @@ Set `project` when a custom auth flow cannot return the Code Assist project:
   "project": "cloudaicompanion-project-id"
 }
 ```
-
-### OpenCode
-
-OpenCode stores underlying provider credentials at `~/.local/share/opencode/auth.json`, but OpenCode is not one subscription: it routes requests to many providers with separate quotas. It has no provider-level account quota endpoint. `--provider opencode` reports this explicit gap in `errors`; query configured underlying providers directly. No OpenCode CLI process starts.
 
 ## Provider contracts
 
