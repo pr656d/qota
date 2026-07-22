@@ -1,0 +1,40 @@
+{
+  "name": "podium-usage",
+  "version": "0.1.0",
+  "description": "Auth-based Claude, Codex, and Gemini quota tracker",
+  "type": "module",
+  "bin": {
+    "podium-usage": "bin/podium-usage.js"
+  },
+  "exports": "./src/index.js",
+  "files": [
+    "bin",
+    "src",
+    "README.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "test": "node --test",
+    "check": "node --check bin/podium-usage.js && node --check src/index.js"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/prem/podium-usage.git"
+  },
+  "bugs": {
+    "url": "https://github.com/prem/podium-usage/issues"
+  },
+  "homepage": "https://github.com/prem/podium-usage#readme",
+  "keywords": [
+    "claude",
+    "codex",
+    "gemini",
+    "quota",
+    "usage",
+    "cli"
+  ]
+}
