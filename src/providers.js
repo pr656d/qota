@@ -8,13 +8,18 @@ const DEFAULT_PATHS = {
   claude: join(homedir(), '.claude', '.credentials.json'),
   codex: join(homedir(), '.codex', 'auth.json'),
   gemini: join(homedir(), '.gemini', 'oauth_creds.json'),
+  antigravity: join(homedir(), '.gemini', 'antigravity-cli', 'antigravity-oauth-token'),
+  opencode: join(homedir(), '.local', 'share', 'opencode', 'auth.json'),
 };
 
 const DEFAULT_ENDPOINTS = {
   claude: 'https://api.anthropic.com/api/oauth/usage',
   codex: 'https://chatgpt.com/backend-api/wham/usage',
   gemini: 'https://cloudcode-pa.googleapis.com/v1internal:fetchAvailableModels',
+  antigravity: 'https://daily-cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary',
 };
+
+const ANTIGRAVITY_LOAD_ENDPOINT = 'https://daily-cloudcode-pa.googleapis.com/v1internal:loadCodeAssist';
 
 function number(value) {
   return typeof value === 'number' && Number.isFinite(value) ? value : undefined;
@@ -51,9 +56,26 @@ function tokenFor(provider, credentials) {
   return candidates.find((candidate) => typeof candidate === 'string' && candidate.length > 0);
 }
 
+function projectFrom(value) {
+  if (!value || typeof value !== 'object') return undefined;
+  if (typeof value.cloudaicompanionProject === 'string') return value.cloudaicompanionProject;
+  if (typeof value.cloudAiCompanionProject === 'string') return value.cloudAiCompanionProject;
+  for (const child of Object.values(value)) {
+    const project = projectFrom(child);
+    if (project) return project;
+  }
+  return undefined;
+}
+
+function ensureWindows(provider, windows) {
+  if (windows.length === 0) throw new ProviderError(provider, 'usage response contained no quota windows');
+  return windows;
+}
+
 export async function loadCredentials(account) {
   if (account.token) return { access_token: account.token };
-  const environmentToken = process.env[`PODIUM_${account.provider.toUpperCase()}_TOKEN`];
+  const environmentToken = process.env[`PODIUM_${account.provider.toUpperCase()}_TOKEN`]
+    || (account.provider === 'antigravity' ? process.env.AGY_ACCESS_TOKEN : undefined);
   if (environmentToken) return { access_token: environmentToken };
   const path = account.credentialsPath || DEFAULT_PATHS[account.provider];
   try {
@@ -95,6 +117,31 @@ export function parseCodexUsage(payload) {
   return [toWindow('primary', 'primary', primary), toWindow('secondary', 'secondary', secondary)].filter(Boolean);
 }
 
+export function parseAntigravityUsage(payload) {
+  const groups = payload.response?.groups ?? payload.quotaSummary?.groups ?? payload.groups ?? [];
+  if (!Array.isArray(groups)) return [];
+  return groups.flatMap((group, groupIndex) => {
+    const buckets = group.buckets ?? group.quotaBuckets ?? [];
+    if (!Array.isArray(buckets)) return [];
+    return buckets.map((bucket, bucketIndex) => {
+      const remaining = bucket.remainingFraction ?? bucket.remaining_fraction;
+      const usedPercent = number(remaining) === undefined
+        ? bucket.usedPercent ?? bucket.used_percent
+        : (1 - remaining) * 100;
+      const groupName = group.displayName ?? group.name ?? 'Antigravity';
+      const bucketName = bucket.displayName ?? bucket.window ?? bucket.period ?? 'quota';
+      return window(
+        bucket.bucketId ?? bucket.id ?? `${groupIndex}:${bucketIndex}`,
+        `${groupName} ${bucketName}`,
+        usedPercent,
+        bucket.resetTime ?? bucket.reset_at ?? bucket.resetsAt,
+        bucket.limit,
+        bucket.used,
+      );
+    });
+  });
+}
+
 function geminiWindows(payload) {
   const models = payload.models ?? payload.availableModels ?? [];
   const windows = [];
@@ -131,6 +178,9 @@ function snapshot(account, windows, raw) {
 }
 
 export async function fetchUsage(account, options = {}) {
+  if (account.provider === 'opencode') {
+    throw new ProviderError('opencode', 'no provider-level quota endpoint; OpenCode stores credentials for underlying providers, so configure and query that provider directly');
+  }
   const credentials = await loadCredentials(account);
   const token = tokenFor(account.provider, credentials);
   if (!token) throw new ProviderError(account.provider, 'access token missing from credentials');
@@ -142,14 +192,14 @@ export async function fetchUsage(account, options = {}) {
       headers: { authorization, 'anthropic-version': '2023-06-01', 'x-app': 'cli' },
       ...options,
     });
-    return snapshot(account, parseClaudeUsage(payload), payload);
+    return snapshot(account, ensureWindows('claude', parseClaudeUsage(payload)), payload);
   }
   if (account.provider === 'codex') {
     const payload = await requestJson('codex', endpoint, {
       headers: { authorization },
       ...options,
     });
-    return snapshot(account, parseCodexUsage(payload), payload);
+    return snapshot(account, ensureWindows('codex', parseCodexUsage(payload)), payload);
   }
   if (account.provider === 'gemini') {
     const payload = await requestJson('gemini', endpoint, {
@@ -160,7 +210,25 @@ export async function fetchUsage(account, options = {}) {
     });
     return snapshot(account, geminiWindows(payload), payload);
   }
+  if (account.provider === 'antigravity') {
+    const headers = { authorization, 'content-type': 'application/json', 'user-agent': 'antigravity/cli' };
+    const loadPayload = account.project ? undefined : await requestJson('antigravity', account.loadEndpoint || ANTIGRAVITY_LOAD_ENDPOINT, {
+      method: 'POST',
+      headers,
+      body: { metadata: { ideType: 'ANTIGRAVITY', pluginType: 'ANTIGRAVITY' } },
+      ...options,
+    });
+    const project = account.project || projectFrom(loadPayload);
+    if (!project) throw new ProviderError('antigravity', 'loadCodeAssist response did not include cloudaicompanionProject; set account.project to override');
+    const payload = await requestJson('antigravity', endpoint, {
+      method: 'POST',
+      headers,
+      body: { project },
+      ...options,
+    });
+    return snapshot(account, ensureWindows('antigravity', parseAntigravityUsage(payload)), payload);
+  }
   throw new UsageError(`unsupported provider: ${account.provider}`);
 }
 
-export { DEFAULT_ENDPOINTS, DEFAULT_PATHS };
+export { ANTIGRAVITY_LOAD_ENDPOINT, DEFAULT_ENDPOINTS, DEFAULT_PATHS };

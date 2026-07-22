@@ -44,3 +44,31 @@ test('poll --once atomically writes stable JSON schema', async () => {
   assert.equal(written.value.version, 1);
   assert.equal(JSON.parse(chunks[0]).accounts[0].accountId, 'main');
 });
+
+test('collectUsage isolates bad credentials, network errors, and malformed provider responses', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'podium-usage-isolation-'));
+  const goodCredentials = join(directory, 'good.json');
+  const badCredentials = join(directory, 'bad.json');
+  const config = join(directory, 'accounts.json');
+  await writeFile(goodCredentials, JSON.stringify({ claudeAiOauth: { accessToken: 'test-token' } }));
+  await writeFile(badCredentials, '{not-json');
+  await writeFile(config, JSON.stringify({ accounts: [
+    { id: 'good', provider: 'claude', credentialsPath: goodCredentials, endpoint: 'https://example.test/good' },
+    { id: 'bad-credentials', provider: 'claude', credentialsPath: badCredentials, endpoint: 'https://example.test/bad-credentials' },
+    { id: 'network', provider: 'claude', credentialsPath: goodCredentials, endpoint: 'https://example.test/network' },
+    { id: 'malformed', provider: 'claude', credentialsPath: goodCredentials, endpoint: 'https://example.test/malformed' },
+  ] }));
+  const fetchImpl = async (url) => {
+    if (url.endsWith('/good')) return new Response(JSON.stringify({ five_hour: { utilization: 5 } }));
+    if (url.endsWith('/network')) throw new Error('socket closed');
+    if (url.endsWith('/malformed')) return new Response(JSON.stringify({ unexpected: true }));
+    throw new Error(`unexpected URL ${url}`);
+  };
+
+  const report = await collectUsage({ config, fetchImpl, timeoutMs: 100 });
+  assert.deepEqual(report.accounts.map((account) => account.accountId), ['good']);
+  assert.deepEqual(report.errors.map((error) => error.accountId).sort(), ['bad-credentials', 'malformed', 'network']);
+  assert.match(report.errors.find((error) => error.accountId === 'bad-credentials').message, /cannot read credentials/);
+  assert.match(report.errors.find((error) => error.accountId === 'network').message, /socket closed/);
+  assert.match(report.errors.find((error) => error.accountId === 'malformed').message, /no quota windows/);
+});

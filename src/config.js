@@ -20,13 +20,19 @@ async function exists(path) {
 
 function validateAccount(account, index) {
   if (!account || typeof account !== 'object') throw new UsageError(`accounts[${index}] must be an object`);
-  if (!PROVIDERS.has(account.provider)) throw new UsageError(`accounts[${index}].provider must be claude, codex, or gemini`);
+  if (!PROVIDERS.has(account.provider)) throw new UsageError(`accounts[${index}].provider must be claude, codex, gemini, antigravity, or opencode`);
   if (!account.id || typeof account.id !== 'string') throw new UsageError(`accounts[${index}].id must be a non-empty string`);
   if (account.credentialsPath !== undefined && typeof account.credentialsPath !== 'string') {
     throw new UsageError(`accounts[${index}].credentialsPath must be a string`);
   }
   if (account.endpoint !== undefined && typeof account.endpoint !== 'string') {
     throw new UsageError(`accounts[${index}].endpoint must be a string`);
+  }
+  if (account.loadEndpoint !== undefined && typeof account.loadEndpoint !== 'string') {
+    throw new UsageError(`accounts[${index}].loadEndpoint must be a string`);
+  }
+  if (account.project !== undefined && typeof account.project !== 'string') {
+    throw new UsageError(`accounts[${index}].project must be a string`);
   }
   return account;
 }

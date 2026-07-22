@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { parseClaudeUsage, parseCodexUsage } from '../src/providers.js';
+import { parseAntigravityUsage, parseClaudeUsage, parseCodexUsage } from '../src/providers.js';
 
 test('parseClaudeUsage normalizes subscription windows', () => {
   const windows = parseClaudeUsage({
@@ -23,4 +23,21 @@ test('parseCodexUsage accepts wham rate-limit payload', () => {
   assert.equal(windows[0].percentUsed, 12);
   assert.equal(windows[0].remainingPercent, 88);
   assert.equal(windows[1].resetsAt, '2026-07-29T00:00:00.000Z');
+});
+
+test('parseAntigravityUsage normalizes grouped remaining-fraction buckets', () => {
+  const windows = parseAntigravityUsage({
+    response: {
+      groups: [{
+        displayName: 'Gemini models',
+        buckets: [{ bucketId: 'gemini-weekly', displayName: 'weekly', remainingFraction: 0.7, resetTime: '2026-07-29T00:00:00Z' }],
+      }],
+    },
+  });
+  assert.equal(windows.length, 1);
+  assert.equal(windows[0].key, 'gemini-weekly');
+  assert.equal(windows[0].label, 'Gemini models weekly');
+  assert.equal(windows[0].percentUsed, 30.000000000000004);
+  assert.equal(windows[0].remainingPercent, 70);
+  assert.equal(windows[0].resetsAt, '2026-07-29T00:00:00.000Z');
 });

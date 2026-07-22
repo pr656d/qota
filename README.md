@@ -1,6 +1,6 @@
 # podium-usage
 
-Standalone quota tracker for Claude, Codex, Gemini accounts. Reads OAuth credentials directly, calls provider usage services, never starts or shells out to provider CLIs.
+Standalone quota tracker for Claude, Codex, Gemini, Antigravity accounts. Reads OAuth credentials directly, calls provider usage services, never starts or shells out to provider CLIs.
 
 Built as an auth/usage companion to [ccusage](https://github.com/ryoppippi/ccusage): ccusage remains best for local token and cost history; `podium-usage` records current subscription quota snapshots for automation.
 
@@ -58,6 +58,8 @@ Without configuration, existing credentials are discovered here:
 - Claude: `~/.claude/.credentials.json`
 - Codex: `~/.codex/auth.json`
 - Gemini: `~/.gemini/oauth_creds.json`
+- Antigravity: `~/.gemini/antigravity-cli/antigravity-oauth-token`
+- OpenCode: `~/.local/share/opencode/auth.json`
 
 Environment tokens work without any credential file:
 
@@ -65,6 +67,7 @@ Environment tokens work without any credential file:
 export PODIUM_CLAUDE_TOKEN='...'
 export PODIUM_CODEX_TOKEN='...'
 export PODIUM_GEMINI_TOKEN='...'
+export PODIUM_ANTIGRAVITY_TOKEN='...'
 ```
 
 Provider CLIs are not required. OAuth access must be valid; expired/revoked credentials produce account-level errors without preventing other accounts from being reported.
@@ -98,7 +101,26 @@ Create `~/.podium/accounts.json`, or use `--config /path/to/accounts.json`:
 }
 ```
 
-Use `--provider claude`, `--provider codex`, or `--provider gemini` to filter.
+Use `--provider claude`, `--provider codex`, `--provider gemini`, `--provider antigravity`, or `--provider opencode` to filter.
+
+### Antigravity
+
+Antigravity account discovery reads `~/.gemini/antigravity-cli/antigravity-oauth-token`; `PODIUM_ANTIGRAVITY_TOKEN` or `AGY_ACCESS_TOKEN` override it. Direct Google Code Assist calls obtain `cloudaicompanionProject` through `loadCodeAssist`, then poll `retrieveUserQuotaSummary` for grouped 5-hour and weekly quota buckets. No `agy` binary starts.
+
+Set `project` when a custom auth flow cannot return the Code Assist project:
+
+```json
+{
+  "id": "work-agy",
+  "provider": "antigravity",
+  "credentialsPath": "/Users/name/.gemini/antigravity-cli/antigravity-oauth-token",
+  "project": "cloudaicompanion-project-id"
+}
+```
+
+### OpenCode
+
+OpenCode stores underlying provider credentials at `~/.local/share/opencode/auth.json`, but OpenCode is not one subscription: it routes requests to many providers with separate quotas. It has no provider-level account quota endpoint. `--provider opencode` reports this explicit gap in `errors`; query configured underlying providers directly. No OpenCode CLI process starts.
 
 ## Provider contracts
 
@@ -107,6 +129,7 @@ Provider subscription usage APIs are authenticated services, not stable public S
 - Claude: `https://api.anthropic.com/api/oauth/usage`
 - Codex: `https://chatgpt.com/backend-api/wham/usage`
 - Gemini: `https://cloudcode-pa.googleapis.com/v1internal:fetchAvailableModels`
+- Antigravity: `https://daily-cloudcode-pa.googleapis.com/v1internal:loadCodeAssist`, then `https://daily-cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary`
 
 An account may set `endpoint` in `accounts.json` to use a provider contract update or a test endpoint. Gemini returns model quota metadata where supplied by the active plan; accounts with no returned quota window remain successful with an empty `windows` array.
 
