@@ -6,7 +6,7 @@ import test from 'node:test';
 import { collectUsage, runCli } from '../src/index.js';
 
 async function fixture() {
-  const directory = await mkdtemp(join(tmpdir(), 'podium-usage-'));
+  const directory = await mkdtemp(join(tmpdir(), 'quota-pulse-'));
   const credentials = join(directory, 'claude.json');
   const config = join(directory, 'accounts.json');
   await writeFile(credentials, JSON.stringify({ claudeAiOauth: { accessToken: 'test-token' } }));
@@ -46,7 +46,7 @@ test('poll --once atomically writes stable JSON schema', async () => {
 });
 
 test('collectUsage isolates bad credentials, network errors, and malformed provider responses', async () => {
-  const directory = await mkdtemp(join(tmpdir(), 'podium-usage-isolation-'));
+  const directory = await mkdtemp(join(tmpdir(), 'quota-pulse-isolation-'));
   const goodCredentials = join(directory, 'good.json');
   const badCredentials = join(directory, 'bad.json');
   const config = join(directory, 'accounts.json');

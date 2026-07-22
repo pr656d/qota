@@ -6,7 +6,7 @@ import { UsageError } from './errors.js';
 import { writeJsonAtomic } from './fs.js';
 import { fetchUsage } from './providers.js';
 
-const HELP = `podium-usage <command> [options]
+const HELP = `quota-pulse <command> [options]
 
 Commands:
   list                 Fetch current quota for configured accounts
@@ -99,7 +99,7 @@ async function pollOnce(options, dependencies) {
 }
 
 function detachPoll(argv, output) {
-  const childArgs = [fileURLToPath(new URL('../bin/podium-usage.js', import.meta.url)), 'poll', ...argv.filter((value) => value !== '--background')];
+  const childArgs = [fileURLToPath(new URL('../bin/quota-pulse.js', import.meta.url)), 'poll', ...argv.filter((value) => value !== '--background')];
   const child = spawn(process.execPath, childArgs, { detached: true, stdio: 'ignore' });
   child.unref();
   output.write(`Started poll process ${child.pid}\n`);

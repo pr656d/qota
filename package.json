@@ -1,10 +1,10 @@
 {
-  "name": "podium-usage",
+  "name": "quota-pulse",
   "version": "0.1.0",
-  "description": "Auth-based Claude, Codex, and Gemini quota tracker",
+  "description": "Auth-based multi-provider AI quota tracker",
   "type": "module",
   "bin": {
-    "podium-usage": "bin/podium-usage.js"
+    "quota-pulse": "bin/quota-pulse.js"
   },
   "exports": "./src/index.js",
   "files": [
@@ -15,7 +15,7 @@
   ],
   "scripts": {
     "test": "node --test",
-    "check": "node --check bin/podium-usage.js && node --check src/index.js"
+    "check": "node --check bin/quota-pulse.js && node --check src/index.js"
   },
   "engines": {
     "node": ">=20"
@@ -23,12 +23,12 @@
   "license": "MIT",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/prem/podium-usage.git"
+    "url": "git+https://github.com/prem/quota-pulse.git"
   },
   "bugs": {
-    "url": "https://github.com/prem/podium-usage/issues"
+    "url": "https://github.com/prem/quota-pulse/issues"
   },
-  "homepage": "https://github.com/prem/podium-usage#readme",
+  "homepage": "https://github.com/prem/quota-pulse#readme",
   "keywords": [
     "claude",
     "codex",

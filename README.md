@@ -1,13 +1,11 @@
-# podium-usage
+# quota-pulse
 
 Standalone quota tracker for Claude, Codex, Gemini, Antigravity accounts. Reads OAuth credentials directly, calls provider usage services, never starts or shells out to provider CLIs.
-
-Built as an auth/usage companion to [ccusage](https://github.com/ryoppippi/ccusage): ccusage remains best for local token and cost history; `podium-usage` records current subscription quota snapshots for automation.
 
 ## Install
 
 ```sh
-npm install --global podium-usage
+npm install --global quota-pulse
 ```
 
 Requires Node.js 20+.
@@ -15,11 +13,11 @@ Requires Node.js 20+.
 ## Commands
 
 ```sh
-podium-usage list
-podium-usage list --json
-podium-usage poll --interval 60
-podium-usage poll --interval 60 --background
-podium-usage poll --once --json
+quota-pulse list
+quota-pulse list --json
+quota-pulse poll --interval 60
+quota-pulse poll --interval 60 --background
+quota-pulse poll --once --json
 ```
 
 `list --json` emits one stable document:
@@ -124,7 +122,7 @@ OpenCode stores underlying provider credentials at `~/.local/share/opencode/auth
 
 ## Provider contracts
 
-Provider subscription usage APIs are authenticated services, not stable public SDK APIs. Default endpoints mirror current ccusage-compatible OAuth usage flows:
+Provider subscription usage APIs are authenticated services, not stable public SDK APIs. Default endpoints use current OAuth usage flows:
 
 - Claude: `https://api.anthropic.com/api/oauth/usage`
 - Codex: `https://chatgpt.com/backend-api/wham/usage`
