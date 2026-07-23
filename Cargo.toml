@@ -4,7 +4,7 @@ version = "0.2.0"
 edition = "2024"
 description = "Local AI quota dashboard powered by CLIProxyAPI"
 license = "MIT"
-repository = "https://github.com/prem/qota"
+repository = "https://github.com/pr656d/qota"
 
 [[bin]]
 name = "qota"
