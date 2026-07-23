@@ -15,7 +15,7 @@ Commands:
 Options:
   --json               Print machine-readable JSON
   --config <path>      Accounts config, default ~/.podium/accounts.json
-  --provider <name>    Filter claude, codex, gemini, or antigravity
+  --provider <name>    Filter claude, codex, or antigravity
   --timeout <ms>       HTTP timeout, default 15000
   --interval <seconds> Poll cadence, default 60
   --output <path>      Poll output, default ~/.podium/usage.json
@@ -84,7 +84,10 @@ function formatReset(value) {
   if (!value) return 'unknown';
   const date = new Date(value);
   if (Number.isNaN(date.valueOf())) return value;
-  return date.toISOString().replace('T', ' ').replace(/\.\d{3}Z$/, ' UTC');
+  return date.toLocaleString(undefined, {
+    year: 'numeric', month: 'short', day: 'numeric',
+    hour: '2-digit', minute: '2-digit', second: '2-digit', timeZoneName: 'short',
+  });
 }
 
 function printHuman(report, output = process.stdout) {

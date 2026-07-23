@@ -78,7 +78,7 @@ test('loadAccounts rejects retired opencode provider', async () => {
   const directory = await mkdtemp(join(tmpdir(), 'quota-pulse-provider-'));
   const config = join(directory, 'accounts.json');
   await writeFile(config, JSON.stringify({ accounts: [{ id: 'legacy', provider: 'opencode' }] }));
-  await assert.rejects(loadAccounts(config), /must be claude, codex, gemini, or antigravity/);
+  await assert.rejects(loadAccounts(config), /must be claude, codex, or antigravity/);
 });
 
 test('printHuman removes repeated provider and account names', () => {
@@ -88,11 +88,11 @@ test('printHuman removes repeated provider and account names', () => {
       provider: 'codex', accountId: 'codex', accountLabel: 'codex',
       windows: [{ label: 'primary', percentUsed: 17, resetsAt: '2026-07-28T23:40:29.000Z' }],
     }],
-    errors: [{ provider: 'gemini', accountId: 'gemini', message: 'gemini: invalid credentials' }],
+    errors: [{ provider: 'antigravity', accountId: 'antigravity', message: 'antigravity: invalid credentials' }],
   }, { write: (line) => lines.push(line) });
   assert.deepEqual(lines, [
     'Codex\n',
-    '  Primary: 17% used; resets 2026-07-28 23:40:29 UTC\n',
-    'Gemini: invalid credentials\n',
+    '  Primary: 17% used; resets Jul 29, 2026, 05:10:29 AM GMT+5:30\n',
+    'Antigravity: invalid credentials\n',
   ]);
 });

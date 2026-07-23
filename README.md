@@ -1,6 +1,6 @@
 # quota-pulse
 
-Standalone quota tracker for Claude, Codex, Gemini, Antigravity accounts. Reads OAuth credentials directly, calls provider usage services, never starts or shells out to provider CLIs.
+Standalone quota tracker for Claude, Codex, Antigravity accounts. Reads OAuth credentials directly, calls provider usage services, never starts or shells out to provider CLIs.
 
 ## Install
 
@@ -55,7 +55,6 @@ Without configuration, existing credentials are discovered here:
 
 - Claude: `~/.claude/.credentials.json`
 - Codex: `~/.codex/auth.json`
-- Gemini: `~/.gemini/oauth_creds.json`
 - Antigravity: `~/.gemini/antigravity-cli/antigravity-oauth-token`
 
 Environment tokens work without any credential file:
@@ -63,11 +62,10 @@ Environment tokens work without any credential file:
 ```sh
 export PODIUM_CLAUDE_TOKEN='...'
 export PODIUM_CODEX_TOKEN='...'
-export PODIUM_GEMINI_TOKEN='...'
 export PODIUM_ANTIGRAVITY_TOKEN='...'
 ```
 
-Provider CLIs are not required. OAuth access must be valid; expired/revoked credentials produce account-level errors without preventing other accounts from being reported.
+Provider CLIs are not required. On macOS, discovery reads `Claude Code-credentials` plus Antigravity's `gemini` / `antigravity` Keychain item without printing either token. OAuth access must be valid; expired/revoked credentials produce account-level errors without preventing other accounts from being reported.
 
 ## Multiple accounts
 
@@ -87,33 +85,16 @@ Create `~/.podium/accounts.json`, or use `--config /path/to/accounts.json`:
       "label": "Work Codex",
       "provider": "codex",
       "credentialsPath": "/Users/name/.codex-work/auth.json"
-    },
-    {
-      "id": "gemini",
-      "label": "Gemini",
-      "provider": "gemini",
-      "credentialsPath": "/Users/name/.gemini/oauth_creds.json"
     }
   ]
 }
 ```
 
-Use `--provider claude`, `--provider codex`, `--provider gemini`, or `--provider antigravity` to filter.
+Use `--provider claude`, `--provider codex`, or `--provider antigravity` to filter.
 
 ### Antigravity
 
-Antigravity account discovery reads `~/.gemini/antigravity-cli/antigravity-oauth-token`; `PODIUM_ANTIGRAVITY_TOKEN` or `AGY_ACCESS_TOKEN` override it. Direct Google Code Assist calls obtain `cloudaicompanionProject` through `loadCodeAssist`, then poll `retrieveUserQuotaSummary` for grouped 5-hour and weekly quota buckets. No `agy` binary starts.
-
-Set `project` when a custom auth flow cannot return the Code Assist project:
-
-```json
-{
-  "id": "work-agy",
-  "provider": "antigravity",
-  "credentialsPath": "/Users/name/.gemini/antigravity-cli/antigravity-oauth-token",
-  "project": "cloudaicompanion-project-id"
-}
-```
+Antigravity account discovery reads the active macOS Keychain item (`gemini` / `antigravity`) first, then `~/.gemini/antigravity-cli/antigravity-oauth-token`; `PODIUM_ANTIGRAVITY_TOKEN` or `AGY_ACCESS_TOKEN` override both. Direct Google Code Assist calls poll `retrieveUserQuota` for model quota buckets. No `agy` binary starts. Reset times in human output use local machine time.
 
 ## Provider contracts
 
@@ -121,10 +102,9 @@ Provider subscription usage APIs are authenticated services, not stable public S
 
 - Claude: `https://api.anthropic.com/api/oauth/usage`
 - Codex: `https://chatgpt.com/backend-api/wham/usage`
-- Gemini: `https://cloudcode-pa.googleapis.com/v1internal:fetchAvailableModels`
-- Antigravity: `https://daily-cloudcode-pa.googleapis.com/v1internal:loadCodeAssist`, then `https://daily-cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary`
+- Antigravity: `https://cloudcode-pa.googleapis.com/v1internal:retrieveUserQuota`
 
-An account may set `endpoint` in `accounts.json` to use a provider contract update or a test endpoint. Gemini returns model quota metadata where supplied by the active plan; accounts with no returned quota window remain successful with an empty `windows` array.
+An account may set `endpoint` in `accounts.json` to use a provider contract update or a test endpoint. Accounts with no returned quota window remain successful with an empty `windows` array.
 
 No credentials, access tokens, or raw provider responses are written to `usage.json`.
 

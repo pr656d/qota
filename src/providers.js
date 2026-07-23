@@ -1,24 +1,21 @@
-import { homedir } from 'node:os';
+import { homedir, userInfo } from 'node:os';
 import { join } from 'node:path';
 import { readJson } from './fs.js';
 import { requestJson } from './http.js';
 import { ProviderError, UsageError } from './errors.js';
+import { findGenericPasswordEntries, readGenericPassword } from './keychain.js';
 
 const DEFAULT_PATHS = {
   claude: join(homedir(), '.claude', '.credentials.json'),
   codex: join(homedir(), '.codex', 'auth.json'),
-  gemini: join(homedir(), '.gemini', 'oauth_creds.json'),
   antigravity: join(homedir(), '.gemini', 'antigravity-cli', 'antigravity-oauth-token'),
 };
 
 const DEFAULT_ENDPOINTS = {
   claude: 'https://api.anthropic.com/api/oauth/usage',
   codex: 'https://chatgpt.com/backend-api/wham/usage',
-  gemini: 'https://cloudcode-pa.googleapis.com/v1internal:fetchAvailableModels',
-  antigravity: 'https://daily-cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary',
+  antigravity: 'https://cloudcode-pa.googleapis.com/v1internal:retrieveUserQuota',
 };
-
-const ANTIGRAVITY_LOAD_ENDPOINT = 'https://daily-cloudcode-pa.googleapis.com/v1internal:loadCodeAssist';
 
 function number(value) {
   return typeof value === 'number' && Number.isFinite(value) ? value : undefined;
@@ -51,19 +48,67 @@ function window(key, label, usedPercent, resetsAt, limit, used) {
 function tokenFor(provider, credentials) {
   const candidates = provider === 'claude'
     ? [credentials?.claudeAiOauth?.accessToken, credentials?.accessToken, credentials?.access_token]
-    : [credentials?.tokens?.access_token, credentials?.access_token, credentials?.accessToken, credentials?.token];
+    : [credentials?.tokens?.access_token, credentials?.token?.access_token, credentials?.token?.accessToken, credentials?.access_token, credentials?.accessToken, credentials?.token];
   return candidates.find((candidate) => typeof candidate === 'string' && candidate.length > 0);
 }
 
-function projectFrom(value) {
-  if (!value || typeof value !== 'object') return undefined;
-  if (typeof value.cloudaicompanionProject === 'string') return value.cloudaicompanionProject;
-  if (typeof value.cloudAiCompanionProject === 'string') return value.cloudAiCompanionProject;
-  for (const child of Object.values(value)) {
-    const project = projectFrom(child);
-    if (project) return project;
+function credentialsFromRaw(raw) {
+  try {
+    return JSON.parse(raw);
+  } catch {
+    return { access_token: raw };
   }
-  return undefined;
+}
+
+export function parseAntigravityKeychainCredentials(raw) {
+  if (!raw) return undefined;
+  const prefix = 'go-keyring-base64:';
+  const value = raw.startsWith(prefix) ? Buffer.from(raw.slice(prefix.length), 'base64').toString('utf8') : raw;
+  return credentialsFromRaw(value);
+}
+
+async function antigravityKeychainCredentials() {
+  return parseAntigravityKeychainCredentials(await readGenericPassword('gemini', 'antigravity'));
+}
+
+async function claudeKeychainCredentials() {
+  const currentAccount = userInfo().username;
+  const currentRaw = await readGenericPassword('Claude Code-credentials', currentAccount);
+  if (currentRaw) {
+    const currentCredentials = credentialsFromRaw(currentRaw);
+    if (tokenFor('claude', currentCredentials)) return [currentCredentials];
+  }
+  const services = await findGenericPasswordEntries('Claude Code-credentials');
+  const credentials = [];
+  for (const { service, account } of services) {
+    const raw = await readGenericPassword(service, account);
+    if (raw) credentials.push(credentialsFromRaw(raw));
+  }
+  return credentials;
+}
+
+async function credentialCandidates(account) {
+  if (account.token) return [{ access_token: account.token }];
+  const environmentToken = process.env[`PODIUM_${account.provider.toUpperCase()}_TOKEN`]
+    || (account.provider === 'antigravity' ? process.env.AGY_ACCESS_TOKEN : undefined);
+  if (environmentToken) return [{ access_token: environmentToken }];
+  if (account.provider === 'antigravity' && !account.credentialsPath) {
+    const credentials = await antigravityKeychainCredentials();
+    if (credentials) return [credentials];
+  }
+  const path = account.credentialsPath || DEFAULT_PATHS[account.provider];
+  try {
+    return [await readJson(path)];
+  } catch (error) {
+    if (account.provider === 'claude' && !account.credentialsPath) {
+      const credentials = await claudeKeychainCredentials();
+      if (credentials.length > 0) return credentials;
+    }
+    if (error.code === 'ENOENT') {
+      throw new ProviderError(account.provider, `credentials not found at ${path}; configure credentialsPath or PODIUM_${account.provider.toUpperCase()}_TOKEN`);
+    }
+    throw new ProviderError(account.provider, `cannot read credentials at ${path}: ${error.message}`);
+  }
 }
 
 function ensureWindows(provider, windows) {
@@ -72,19 +117,7 @@ function ensureWindows(provider, windows) {
 }
 
 export async function loadCredentials(account) {
-  if (account.token) return { access_token: account.token };
-  const environmentToken = process.env[`PODIUM_${account.provider.toUpperCase()}_TOKEN`]
-    || (account.provider === 'antigravity' ? process.env.AGY_ACCESS_TOKEN : undefined);
-  if (environmentToken) return { access_token: environmentToken };
-  const path = account.credentialsPath || DEFAULT_PATHS[account.provider];
-  try {
-    return await readJson(path);
-  } catch (error) {
-    if (error.code === 'ENOENT') {
-      throw new ProviderError(account.provider, `credentials not found at ${path}; configure credentialsPath or PODIUM_${account.provider.toUpperCase()}_TOKEN`);
-    }
-    throw new ProviderError(account.provider, `cannot read credentials at ${path}: ${error.message}`);
-  }
+  return (await credentialCandidates(account))[0];
 }
 
 export function parseClaudeUsage(payload) {
@@ -117,6 +150,23 @@ export function parseCodexUsage(payload) {
 }
 
 export function parseAntigravityUsage(payload) {
+  if (Array.isArray(payload.buckets)) {
+    return payload.buckets.map((bucket, index) => {
+      const remaining = bucket.remainingFraction ?? bucket.remaining_fraction;
+      const usedPercent = number(remaining) === undefined
+        ? bucket.usedPercent ?? bucket.used_percent
+        : (1 - remaining) * 100;
+      const model = bucket.modelId ?? bucket.model_id ?? 'Antigravity';
+      return window(
+        `${model}:${bucket.window ?? index}`,
+        model,
+        usedPercent,
+        bucket.resetTime ?? bucket.reset_at ?? bucket.resetsAt,
+        bucket.limit,
+        bucket.used,
+      );
+    });
+  }
   const groups = payload.response?.groups ?? payload.quotaSummary?.groups ?? payload.groups ?? [];
   if (!Array.isArray(groups)) return [];
   return groups.flatMap((group, groupIndex) => {
@@ -141,30 +191,6 @@ export function parseAntigravityUsage(payload) {
   });
 }
 
-function geminiWindows(payload) {
-  const models = payload.models ?? payload.availableModels ?? [];
-  const windows = [];
-  for (const model of models) {
-    const quota = model.quotaInfo ?? model.quota_info ?? model.quota;
-    if (!quota) continue;
-    const entries = Array.isArray(quota) ? quota : [quota];
-    for (const entry of entries) {
-      const limit = entry.limit ?? entry.maxRequests ?? entry.max_requests;
-      const used = entry.used ?? entry.usedRequests ?? entry.used_requests;
-      const key = `${model.name ?? model.id ?? 'model'}:${entry.window ?? entry.period ?? windows.length}`;
-      windows.push(window(
-        key,
-        `${model.displayName ?? model.name ?? 'Gemini'} ${entry.window ?? entry.period ?? 'quota'}`,
-        entry.usedPercent ?? entry.used_percent ?? percentageUsed(used, limit),
-        entry.resetAt ?? entry.reset_at ?? entry.resetsAt,
-        limit,
-        used,
-      ));
-    }
-  }
-  return windows;
-}
-
 function snapshot(account, windows, raw) {
   return {
     provider: account.provider,
@@ -177,19 +203,28 @@ function snapshot(account, windows, raw) {
 }
 
 export async function fetchUsage(account, options = {}) {
+  if (account.provider === 'claude') {
+    let lastError;
+    for (const credentials of await credentialCandidates(account)) {
+      const token = tokenFor('claude', credentials);
+      if (!token) continue;
+      try {
+        const payload = await requestJson('claude', account.endpoint || DEFAULT_ENDPOINTS.claude, {
+          headers: { authorization: `Bearer ${token}`, 'anthropic-version': '2023-06-01', 'x-app': 'cli' },
+          ...options,
+        });
+        return snapshot(account, ensureWindows('claude', parseClaudeUsage(payload)), payload);
+      } catch (error) {
+        lastError = error;
+      }
+    }
+    throw lastError ?? new ProviderError('claude', 'access token missing from credentials');
+  }
   const credentials = await loadCredentials(account);
   const token = tokenFor(account.provider, credentials);
   if (!token) throw new ProviderError(account.provider, 'access token missing from credentials');
   const endpoint = account.endpoint || DEFAULT_ENDPOINTS[account.provider];
   const authorization = `Bearer ${token}`;
-
-  if (account.provider === 'claude') {
-    const payload = await requestJson('claude', endpoint, {
-      headers: { authorization, 'anthropic-version': '2023-06-01', 'x-app': 'cli' },
-      ...options,
-    });
-    return snapshot(account, ensureWindows('claude', parseClaudeUsage(payload)), payload);
-  }
   if (account.provider === 'codex') {
     const payload = await requestJson('codex', endpoint, {
       headers: { authorization },
@@ -197,29 +232,11 @@ export async function fetchUsage(account, options = {}) {
     });
     return snapshot(account, ensureWindows('codex', parseCodexUsage(payload)), payload);
   }
-  if (account.provider === 'gemini') {
-    const payload = await requestJson('gemini', endpoint, {
-      method: 'POST',
-      headers: { authorization, 'content-type': 'application/json' },
-      body: account.requestBody ?? { metadata: { ideType: 'GEMINI_CLI', pluginType: 'GEMINI' } },
-      ...options,
-    });
-    return snapshot(account, geminiWindows(payload), payload);
-  }
   if (account.provider === 'antigravity') {
-    const headers = { authorization, 'content-type': 'application/json', 'user-agent': 'antigravity/cli' };
-    const loadPayload = account.project ? undefined : await requestJson('antigravity', account.loadEndpoint || ANTIGRAVITY_LOAD_ENDPOINT, {
-      method: 'POST',
-      headers,
-      body: { metadata: { ideType: 'ANTIGRAVITY', pluginType: 'ANTIGRAVITY' } },
-      ...options,
-    });
-    const project = account.project || projectFrom(loadPayload);
-    if (!project) throw new ProviderError('antigravity', 'loadCodeAssist response did not include cloudaicompanionProject; set account.project to override');
     const payload = await requestJson('antigravity', endpoint, {
       method: 'POST',
-      headers,
-      body: { project },
+      headers: { authorization, 'content-type': 'application/json' },
+      body: account.requestBody ?? {},
       ...options,
     });
     return snapshot(account, ensureWindows('antigravity', parseAntigravityUsage(payload)), payload);
@@ -227,4 +244,4 @@ export async function fetchUsage(account, options = {}) {
   throw new UsageError(`unsupported provider: ${account.provider}`);
 }
 
-export { ANTIGRAVITY_LOAD_ENDPOINT, DEFAULT_ENDPOINTS, DEFAULT_PATHS };
+export { DEFAULT_ENDPOINTS, DEFAULT_PATHS };

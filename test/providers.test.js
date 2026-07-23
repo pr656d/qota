@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { parseAntigravityUsage, parseClaudeUsage, parseCodexUsage } from '../src/providers.js';
+import { parseAntigravityKeychainCredentials, parseAntigravityUsage, parseClaudeUsage, parseCodexUsage } from '../src/providers.js';
 
 test('parseClaudeUsage normalizes subscription windows', () => {
   const windows = parseClaudeUsage({
@@ -29,15 +29,29 @@ test('parseAntigravityUsage normalizes grouped remaining-fraction buckets', () =
   const windows = parseAntigravityUsage({
     response: {
       groups: [{
-        displayName: 'Gemini models',
-        buckets: [{ bucketId: 'gemini-weekly', displayName: 'weekly', remainingFraction: 0.7, resetTime: '2026-07-29T00:00:00Z' }],
+        displayName: 'Models',
+        buckets: [{ bucketId: 'weekly', displayName: 'weekly', remainingFraction: 0.7, resetTime: '2026-07-29T00:00:00Z' }],
       }],
     },
   });
   assert.equal(windows.length, 1);
-  assert.equal(windows[0].key, 'gemini-weekly');
-  assert.equal(windows[0].label, 'Gemini models weekly');
+  assert.equal(windows[0].key, 'weekly');
+  assert.equal(windows[0].label, 'Models weekly');
   assert.equal(windows[0].percentUsed, 30.000000000000004);
   assert.equal(windows[0].remainingPercent, 70);
   assert.equal(windows[0].resetsAt, '2026-07-29T00:00:00.000Z');
+});
+
+test('parseAntigravityUsage normalizes direct quota buckets', () => {
+  const windows = parseAntigravityUsage({
+    buckets: [{ modelId: 'model-x', remainingFraction: 0.7, resetTime: '2026-07-29T00:00:00Z' }],
+  });
+  assert.equal(windows[0].key, 'model-x:0');
+  assert.equal(windows[0].label, 'model-x');
+  assert.equal(windows[0].remainingPercent, 70);
+});
+
+test('parse Antigravity Keychain base64 wrapper', () => {
+  const raw = `go-keyring-base64:${Buffer.from(JSON.stringify({ token: { access_token: 'test-token' } })).toString('base64')}`;
+  assert.deepEqual(parseAntigravityKeychainCredentials(raw), { token: { access_token: 'test-token' } });
 });
