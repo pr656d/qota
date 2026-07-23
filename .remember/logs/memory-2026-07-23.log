@@ -1,0 +1,18 @@
+12:20:45 [hook] session-start: PROJECT_DIR=/Users/prem/.worktrees/podium-quota-tracker/CAD-67-phase2-build-20260722-175225 PIPELINE_DIR=/Users/prem/.claude/plugins/cache/claude-plugins-official/remember/0.8.3 REMEMBER_DIR=/Users/prem/Documents/Projects/podium-quota-tracker/.remember
+12:21:01 [hook] session-start: PROJECT_DIR=/Users/prem/.worktrees/podium-quota-tracker/CAD-67-phase2-build-20260722-175225 PIPELINE_DIR=/Users/prem/.claude/plugins/cache/claude-plugins-official/remember/0.8.3 REMEMBER_DIR=/Users/prem/Documents/Projects/podium-quota-tracker/.remember
+12:21:20 [hook] post-tool: PROJECT_DIR=/Users/prem/.worktrees/podium-quota-tracker/CAD-67-phase2-build-20260722-175225 PIPELINE_DIR=/Users/prem/.claude/plugins/cache/claude-plugins-official/remember/0.8.3 PYTHON=python3 REMEMBER_DIR=/Users/prem/Documents/Projects/podium-quota-tracker/.remember
+12:22:20 [hook] post-tool: PROJECT_DIR=/Users/prem/.worktrees/podium-quota-tracker/CAD-67-phase2-build-20260722-175225 PIPELINE_DIR=/Users/prem/.claude/plugins/cache/claude-plugins-official/remember/0.8.3 PYTHON=python3 REMEMBER_DIR=/Users/prem/Documents/Projects/podium-quota-tracker/.remember
+12:22:26 [hook] post-tool: PROJECT_DIR=/Users/prem/.worktrees/podium-quota-tracker/CAD-67-phase2-build-20260722-175225 PIPELINE_DIR=/Users/prem/.claude/plugins/cache/claude-plugins-official/remember/0.8.3 PYTHON=python3 REMEMBER_DIR=/Users/prem/Documents/Projects/podium-quota-tracker/.remember
+12:22:32 [hook] post-tool: PROJECT_DIR=/Users/prem/.worktrees/podium-quota-tracker/CAD-67-phase2-build-20260722-175225 PIPELINE_DIR=/Users/prem/.claude/plugins/cache/claude-plugins-official/remember/0.8.3 PYTHON=python3 REMEMBER_DIR=/Users/prem/Documents/Projects/podium-quota-tracker/.remember
+12:22:38 [hook] post-tool: PROJECT_DIR=/Users/prem/.worktrees/podium-quota-tracker/CAD-67-phase2-build-20260722-175225 PIPELINE_DIR=/Users/prem/.claude/plugins/cache/claude-plugins-official/remember/0.8.3 PYTHON=python3 REMEMBER_DIR=/Users/prem/Documents/Projects/podium-quota-tracker/.remember
+12:22:43 [hook] post-tool: PROJECT_DIR=/Users/prem/.worktrees/podium-quota-tracker/CAD-67-phase2-build-20260722-175225 PIPELINE_DIR=/Users/prem/.claude/plugins/cache/claude-plugins-official/remember/0.8.3 PYTHON=python3 REMEMBER_DIR=/Users/prem/Documents/Projects/podium-quota-tracker/.remember
+12:22:43 [hook] save-session: PROJECT_DIR=/Users/prem/.worktrees/podium-quota-tracker/CAD-67-phase2-build-20260722-175225 PIPELINE_DIR=/Users/prem/.claude/plugins/cache/claude-plugins-official/remember/0.8.3 PYTHON=python3 REMEMBER_DIR=/Users/prem/Documents/Projects/podium-quota-tracker/.remember
+12:22:43 [extract] session d7dacabf-bb88-4b5a-9bfe-bf5132061555
+12:22:44 [extract] 10 exchanges (3 human)
+12:22:44 [haiku] calling (branch: crew/CAD-67-phase2-build-20260722-175225)
+12:22:49 [hook] post-tool: PROJECT_DIR=/Users/prem/.worktrees/podium-quota-tracker/CAD-67-phase2-build-20260722-175225 PIPELINE_DIR=/Users/prem/.claude/plugins/cache/claude-plugins-official/remember/0.8.3 PYTHON=python3 REMEMBER_DIR=/Users/prem/Documents/Projects/podium-quota-tracker/.remember
+12:22:53 [tokens] tokens: 9+21243cache→707out ($0.032268)
+12:22:53 [write] appended: ## 12:22 | crew/CAD-67-phase2-build-20260722-175225
+12:22:53 [write] position → 51
+12:22:53 [ndc] now.md → today-2026-07-23.md
+12:22:53 [git-backup] removed per-slug .gitignore (legacy bootstrap artifact)
