@@ -6,6 +6,7 @@ coverage/
 # Local runtime / user data
 .podium/
 .qota/
+.remember/
 
 # Tooling and agent scratch (internal, not shipped)
 graphify-out/
