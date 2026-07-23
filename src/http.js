@@ -1,6 +1,7 @@
+import { DEFAULT_TIMEOUT_MS } from './constants.js';
 import { ProviderError } from './errors.js';
 
-export async function requestJson(provider, url, { method = 'GET', headers = {}, body, timeoutMs, fetchImpl = globalThis.fetch } = {}) {
+export async function requestJson(provider, url, { method = 'GET', headers = {}, body, timeoutMs = DEFAULT_TIMEOUT_MS, fetchImpl = globalThis.fetch } = {}) {
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), timeoutMs);
 

@@ -1,20 +1,23 @@
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { DEFAULT_POLL_INTERVAL_SECONDS, DEFAULT_TIMEOUT_MS, FORMAT_VERSION } from './constants.js';
-import { defaultConfigPath, defaultOutputPath, loadAccounts } from './config.js';
+import { defaultConfigPath, defaultOutputPath, loadCpaConfig, validateProvider } from './config.js';
 import { UsageError } from './errors.js';
 import { writeJsonAtomic } from './fs.js';
-import { fetchUsage } from './providers.js';
+import { discoverAccounts, fetchUsage } from './providers.js';
+import { setupQota } from './setup.js';
 
-const HELP = `quota-pulse <command> [options]
+const HELP = `qota <command> [options]
 
 Commands:
+  setup                Install and configure local CLIProxyAPI sidecar
   list                 Fetch current quota for configured accounts
   poll                 Poll quotas and write ~/.podium/usage.json
 
 Options:
   --json               Print machine-readable JSON
-  --config <path>      Accounts config, default ~/.podium/accounts.json
+  --providers <names>  Setup OAuth providers, default codex,antigravity
+  --config <path>      Qota config, default ~/.qota/config.json
   --provider <name>    Filter claude, codex, or antigravity
   --timeout <ms>       HTTP timeout, default 15000
   --interval <seconds> Poll cadence, default 60
@@ -34,7 +37,7 @@ function parseArguments(argv) {
     else if (value === '--once') options.once = true;
     else if (value === '--background') options.background = true;
     else if (value === '--help' || value === '-h') options.command = 'help';
-    else if (['--config', '--provider', '--timeout', '--interval', '--output'].includes(value)) {
+    else if (['--config', '--provider', '--providers', '--timeout', '--interval', '--output', '--cpa-url', '--management-key'].includes(value)) {
       const next = rest[index + 1];
       if (!next || next.startsWith('--')) throw new UsageError(`${value} requires a value`);
       options[value.slice(2)] = next;
@@ -56,11 +59,13 @@ function publicSnapshot(snapshot) {
   return publicValue;
 }
 
-export async function collectUsage({ config, provider, timeoutMs, fetchImpl } = {}) {
-  let accounts = await loadAccounts(config || defaultConfigPath());
+export async function collectUsage({ config, provider, timeoutMs, fetchImpl, cpaUrl, managementKey, cpaConfig, discoverAccountsImpl = discoverAccounts, fetchUsageImpl = fetchUsage } = {}) {
+  if (provider) validateProvider(provider);
+  const cpa = cpaConfig || await loadCpaConfig(config || defaultConfigPath(), { cpaUrl, managementKey });
+  let accounts = await discoverAccountsImpl(cpa, { timeoutMs, fetchImpl });
   if (provider) accounts = accounts.filter((account) => account.provider === provider);
   if (accounts.length === 0) throw new UsageError(`no accounts match provider ${provider}`);
-  const settled = await Promise.allSettled(accounts.map((account) => fetchUsage(account, { timeoutMs, fetchImpl })));
+  const settled = await Promise.allSettled(accounts.map((account) => fetchUsageImpl(cpa, account, { timeoutMs, fetchImpl })));
   const snapshots = [];
   const errors = [];
   for (let index = 0; index < settled.length; index += 1) {
@@ -98,8 +103,14 @@ function printHuman(report, output = process.stdout) {
       ? ''
       : ` (${account.accountLabel})`;
     output.write(`${provider}${label}\n`);
+    let currentGroup;
     for (const quota of account.windows) {
-      output.write(`  ${titleCase(quota.label)}: ${formatPercent(quota.percentUsed)} used; resets ${formatReset(quota.resetsAt)}\n`);
+      if (quota.group && quota.group !== currentGroup) {
+        currentGroup = quota.group;
+        output.write(`  ${quota.group}\n`);
+      }
+      const efforts = quota.efforts?.length ? `; efforts ${quota.efforts.map(titleCase).join(', ')}` : '';
+      output.write(`${quota.group ? '    ' : '  '}${quota.label}: ${formatPercent(quota.percentUsed)} used; resets ${formatReset(quota.resetsAt)}${efforts}\n`);
     }
     if (account.windows.length === 0) output.write('  No quota windows returned.\n');
   }
@@ -116,6 +127,9 @@ async function pollOnce(options, dependencies) {
   const report = await collectUsage({
     config: options.config,
     provider: options.provider,
+    cpaUrl: options['cpa-url'],
+    managementKey: options['management-key'],
+    cpaConfig: dependencies.cpaConfig,
     timeoutMs: toNumber(options.timeout, '--timeout', DEFAULT_TIMEOUT_MS),
     fetchImpl: dependencies.fetchImpl,
   });
@@ -126,7 +140,7 @@ async function pollOnce(options, dependencies) {
 }
 
 function detachPoll(argv, output) {
-  const childArgs = [fileURLToPath(new URL('../bin/quota-pulse.js', import.meta.url)), 'poll', ...argv.filter((value) => value !== '--background')];
+  const childArgs = [fileURLToPath(new URL('../bin/qota.js', import.meta.url)), 'poll', ...argv.filter((value) => value !== '--background')];
   const child = spawn(process.execPath, childArgs, { detached: true, stdio: 'ignore' });
   child.unref();
   output.write(`Started poll process ${child.pid}\n`);
@@ -139,7 +153,13 @@ export async function runCli(argv, dependencies = {}) {
     output.write(HELP);
     return;
   }
-  if (!['list', 'poll'].includes(options.command)) throw new UsageError(`unknown command: ${options.command}`);
+  if (!['setup', 'list', 'poll'].includes(options.command)) throw new UsageError(`unknown command: ${options.command}`);
+  if (options.command === 'setup') {
+    if (options.background || options.json || options.provider || options.interval || options.output || options.once) {
+      throw new UsageError('setup accepts only --providers and --config');
+    }
+    return setupQota({ providers: options.providers, configPath: options.config, output, dependencies });
+  }
   if (options.background && options.command !== 'poll') throw new UsageError('--background only works with poll');
   if (options.background) return detachPoll(argv, output);
   const context = { ...dependencies, output };
@@ -147,6 +167,9 @@ export async function runCli(argv, dependencies = {}) {
     const report = await collectUsage({
       config: options.config,
       provider: options.provider,
+      cpaUrl: options['cpa-url'],
+      managementKey: options['management-key'],
+      cpaConfig: dependencies.cpaConfig,
       timeoutMs: toNumber(options.timeout, '--timeout', DEFAULT_TIMEOUT_MS),
       fetchImpl: dependencies.fetchImpl,
     });

@@ -1,10 +1,10 @@
 {
-  "name": "quota-pulse",
+  "name": "qota",
   "version": "0.1.0",
   "description": "Auth-based multi-provider AI quota tracker",
   "type": "module",
   "bin": {
-    "quota-pulse": "bin/quota-pulse.js"
+    "qota": "bin/qota.js"
   },
   "exports": "./src/index.js",
   "files": [
@@ -15,7 +15,7 @@
   ],
   "scripts": {
     "test": "node --test",
-    "check": "node --check bin/quota-pulse.js && node --check src/index.js"
+    "check": "node --check bin/qota.js && node --check src/index.js && node --check src/providers.js && node --check src/setup.js"
   },
   "engines": {
     "node": ">=20"
@@ -23,12 +23,12 @@
   "license": "MIT",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/prem/quota-pulse.git"
+    "url": "git+https://github.com/prem/qota.git"
   },
   "bugs": {
-    "url": "https://github.com/prem/quota-pulse/issues"
+    "url": "https://github.com/prem/qota/issues"
   },
-  "homepage": "https://github.com/prem/quota-pulse#readme",
+  "homepage": "https://github.com/prem/qota#readme",
   "keywords": [
     "claude",
     "codex",
