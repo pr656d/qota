@@ -2525,10 +2525,10 @@ fn draw_rail(frame: &mut Frame, area: Rect, app: &App, focused: bool) {
         Span::styled("\u{25b2}", Style::default().fg(c_err())),
         Span::styled(" err", Style::default().fg(c_meta())),
     ]);
-    let add = Line::from(Span::styled(
-        "+ Add account",
-        Style::default().fg(c_accent()),
-    ));
+    let add = Line::from(vec![
+        Span::styled("+ Add account", Style::default().fg(c_accent())),
+        Span::styled("  n", Style::default().fg(c_faint())),
+    ]);
     // Pin legend + add-account near the bottom.
     let body_height = inner.height as usize;
     while lines.len() + 3 < body_height {
@@ -3117,7 +3117,7 @@ fn draw_help(frame: &mut Frame, area: Rect) {
         ("Enter", "Open details / action"),
         ("r", "Refresh"),
         ("a", "Manage accounts"),
-        ("s", "Setup provider"),
+        ("n / s", "Add account / setup"),
         ("?", "Help"),
         ("q", "Quit"),
     ];
@@ -3222,6 +3222,28 @@ fn dashboard(config_path: PathBuf) -> Result<()> {
     result
 }
 
+/// Runs the setup/OAuth flow to add or reconnect an account, then reloads quota.
+fn run_add_account(terminal: &mut AppTerminal, app: &mut App, config_path: &Path) -> Result<()> {
+    match setup_tui(terminal, config_path, None) {
+        Ok(Some(message)) => {
+            app.status = message;
+            let report = read_cpa_config(config_path)
+                .ok()
+                .and_then(|config| collect_usage(&config, None, 15_000).ok());
+            app.set_report(report);
+            app.last_refreshed = now_clock();
+            app.flash = true;
+            app.refresh_failed = false;
+        }
+        Ok(None) => app.status = "Setup cancelled".to_string(),
+        Err(error) => {
+            app.status = error.to_string();
+            app.refresh_failed = true;
+        }
+    }
+    Ok(())
+}
+
 fn run_dashboard(terminal: &mut AppTerminal, app: &mut App, config_path: &Path) -> Result<()> {
     loop {
         terminal.draw(|frame| draw_dashboard(frame, app))?;
@@ -3266,23 +3288,9 @@ fn run_dashboard(terminal: &mut AppTerminal, app: &mut App, config_path: &Path) 
                 app.refreshing = false;
             }
             KeyCode::Char('a') => app.focus = Focus::Rail,
-            KeyCode::Char('s') => match setup_tui(terminal, config_path, None) {
-                Ok(Some(message)) => {
-                    app.status = message;
-                    let report = read_cpa_config(config_path)
-                        .ok()
-                        .and_then(|config| collect_usage(&config, None, 15_000).ok());
-                    app.set_report(report);
-                    app.last_refreshed = now_clock();
-                    app.flash = true;
-                    app.refresh_failed = false;
-                }
-                Ok(None) => app.status = "Setup cancelled".to_string(),
-                Err(error) => {
-                    app.status = error.to_string();
-                    app.refresh_failed = true;
-                }
-            },
+            KeyCode::Char('s') | KeyCode::Char('n') | KeyCode::Char('+') => {
+                run_add_account(terminal, app, config_path)?
+            }
             KeyCode::Char('d') => {
                 if app.selected_entry().map(|entry| entry.health) == Some(Health::Error) {
                     app.details = !app.details;
