@@ -1,8 +1,20 @@
+# Build output
+target/
 node_modules/
 coverage/
+
+# Local runtime / user data
 .podium/
+.qota/
+
+# Tooling and agent scratch (internal, not shipped)
 graphify-out/
 .tools/
-target/
-.DS_Store
 .crew-prompt.txt
+.claude/settings.local.json
+design/
+
+# OS noise
+.DS_Store
+Thumbs.db
+*.swp
