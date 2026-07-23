@@ -2271,6 +2271,7 @@ struct App {
     status: String,
     last_refreshed: String,
     refreshing: bool,
+    refresh_failed: bool,
     flash: bool,
     scroll: u16,
 }
@@ -2287,6 +2288,7 @@ impl App {
             status,
             last_refreshed: now_clock(),
             refreshing: false,
+            refresh_failed: false,
             flash: false,
             scroll: 0,
         };
@@ -2411,9 +2413,11 @@ fn draw_header(frame: &mut Frame, area: Rect, app: &App) {
         Style::default().fg(c_meta()),
     ));
     let (refresh_text, refresh_color) = if app.refreshing {
-        ("refreshing\u{2026}", c_info())
+        ("refreshing\u{2026}".to_string(), c_info())
+    } else if app.refresh_failed {
+        (format!("\u{26a0} {}", truncate(&app.status, 40)), c_err())
     } else {
-        ("live", c_ok())
+        ("live".to_string(), c_ok())
     };
     right.push(Span::styled(
         format!(" \u{b7} {refresh_text}"),
@@ -3251,8 +3255,12 @@ fn run_dashboard(terminal: &mut AppTerminal, app: &mut App, config_path: &Path) 
                     Ok(value) => {
                         app.set_report(Some(value));
                         app.status = "Live quota refreshed".to_string();
+                        app.refresh_failed = false;
                     }
-                    Err(error) => app.status = error.to_string(),
+                    Err(error) => {
+                        app.status = error.to_string();
+                        app.refresh_failed = true;
+                    }
                 }
                 app.last_refreshed = now_clock();
                 app.refreshing = false;
@@ -3267,9 +3275,13 @@ fn run_dashboard(terminal: &mut AppTerminal, app: &mut App, config_path: &Path) 
                     app.set_report(report);
                     app.last_refreshed = now_clock();
                     app.flash = true;
+                    app.refresh_failed = false;
                 }
                 Ok(None) => app.status = "Setup cancelled".to_string(),
-                Err(error) => app.status = error.to_string(),
+                Err(error) => {
+                    app.status = error.to_string();
+                    app.refresh_failed = true;
+                }
             },
             KeyCode::Char('d') => {
                 if app.selected_entry().map(|entry| entry.health) == Some(Health::Error) {
@@ -3581,6 +3593,24 @@ mod tests {
         assert!(output.contains("Refresh"));
         assert!(output.contains("Setup"));
         assert!(!output.contains("Open OpenAI Platform"));
+    }
+
+    #[test]
+    fn refresh_failure_is_visible_in_header() {
+        let backend = TestBackend::new(120, 30);
+        let mut terminal = Terminal::new(backend).unwrap();
+        let mut app = App::new(None, "loaded".into());
+        app.status = "sidecar unavailable".to_string();
+        app.refresh_failed = true;
+        terminal.draw(|frame| draw_dashboard(frame, &app)).unwrap();
+        let output = terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect::<String>();
+        assert!(output.contains("sidecar unavailable"));
     }
 
     #[test]
