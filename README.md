@@ -1,8 +1,11 @@
 <div align="center">
 
-# qota
+# QOTA
 
-**Every AI coding subscription you pay for — one terminal dashboard.**
+<samp>Local quota dashboard</samp>
+
+**Qota reads AI quota from provider backends running locally on your machine.**
+**Nothing is fetched until you add a provider and sign in.**
 
 Live quota windows for Claude, Codex, and Antigravity. Multiple accounts per provider.
 No provider CLI, no API key, no Node.js. Just OAuth and a local sidecar.
