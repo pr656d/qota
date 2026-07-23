@@ -1,0 +1,3648 @@
+use std::{
+    collections::{BTreeMap, HashSet},
+    env,
+    fs::{self, File, OpenOptions},
+    io::{self, BufRead, BufReader, IsTerminal, Read, Write},
+    net::TcpStream,
+    path::{Path, PathBuf},
+    process::{Child, ChildStdin, Command as ProcessCommand, Stdio},
+    sync::mpsc,
+    thread,
+    time::Duration,
+};
+
+use anyhow::{Context, Result, anyhow, bail};
+use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+use chrono::{DateTime, Local, Utc};
+use clap::{Parser, Subcommand};
+use crossterm::{
+    event::{self, Event, KeyCode, KeyEventKind},
+    execute,
+    terminal::{EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode},
+};
+use directories::BaseDirs;
+use ratatui::{
+    Frame, Terminal,
+    backend::{Backend, CrosstermBackend},
+    layout::{Alignment, Constraint, Direction, Layout, Rect},
+    style::{Color, Modifier, Style},
+    text::{Line, Span, Text},
+    widgets::{
+        Block, Borders, Clear, Paragraph, Scrollbar, ScrollbarOrientation, ScrollbarState, Wrap,
+    },
+};
+use reqwest::blocking::{Client, Response};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use thiserror::Error;
+
+const MANAGEMENT_PATH: &str = "/v0/management";
+const CODEX_USAGE_URL: &str = "https://chatgpt.com/backend-api/wham/usage";
+const GOOGLE_LOAD_ASSIST_URL: &str =
+    "https://cloudcode-pa.googleapis.com/v1internal:loadCodeAssist";
+const ANTIGRAVITY_MODELS_URL: &str =
+    "https://cloudcode-pa.googleapis.com/v1internal:fetchAvailableModels";
+const RELEASE_URL: &str = "https://api.github.com/repos/router-for-me/CLIProxyAPI/releases/latest";
+const DEFAULT_CPA_URL: &str = "http://127.0.0.1:8317";
+const FORMAT_VERSION: u8 = 1;
+
+type AppTerminal = Terminal<CrosstermBackend<io::Stdout>>;
+
+#[derive(Parser, Debug)]
+#[command(
+    name = "qota",
+    version,
+    about = "Local AI quota dashboard powered by CLIProxyAPI"
+)]
+struct Cli {
+    #[command(subcommand)]
+    command: Option<Commands>,
+}
+
+#[derive(Subcommand, Debug)]
+enum Commands {
+    /// Connect providers through CLIProxyAPI OAuth
+    Setup {
+        /// Comma-separated providers. Skips provider picker.
+        #[arg(long)]
+        providers: Option<String>,
+        #[arg(long)]
+        config: Option<PathBuf>,
+    },
+    /// Print live quota data
+    List {
+        #[arg(long)]
+        json: bool,
+        #[arg(long)]
+        provider: Option<String>,
+        #[arg(long)]
+        config: Option<PathBuf>,
+        #[arg(long, default_value_t = 15_000)]
+        timeout: u64,
+    },
+    /// Write quota snapshots to ~/.podium/usage.json
+    Poll {
+        #[arg(long, default_value_t = 60)]
+        interval: u64,
+        #[arg(long)]
+        once: bool,
+        #[arg(long)]
+        background: bool,
+        #[arg(long)]
+        json: bool,
+        #[arg(long)]
+        provider: Option<String>,
+        #[arg(long)]
+        output: Option<PathBuf>,
+        #[arg(long)]
+        config: Option<PathBuf>,
+        #[arg(long, default_value_t = 15_000)]
+        timeout: u64,
+    },
+}
+
+#[derive(Debug, Error)]
+#[error("{provider}: {message}")]
+struct ProviderError {
+    provider: String,
+    message: String,
+}
+
+impl ProviderError {
+    fn new(provider: impl Into<String>, message: impl Into<String>) -> Self {
+        Self {
+            provider: provider.into(),
+            message: message.into(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct StoredConfig {
+    #[serde(alias = "url")]
+    cpa_url: Option<String>,
+    management_key: String,
+    cpa_binary: Option<String>,
+    cpa_config_path: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+struct CpaConfig {
+    url: String,
+    management_key: String,
+    binary: Option<PathBuf>,
+    cpa_config_path: Option<PathBuf>,
+}
+
+#[derive(Debug, Clone)]
+struct Account {
+    id: String,
+    label: String,
+    provider: String,
+    auth_index: String,
+    raw: Value,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct QuotaWindow {
+    key: String,
+    label: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    group: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    efforts: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    percent_used: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    remaining_percent: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    resets_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AccountSnapshot {
+    provider: String,
+    account_id: String,
+    account_label: String,
+    fetched_at: String,
+    windows: Vec<QuotaWindow>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ReportError {
+    provider: String,
+    account_id: String,
+    #[serde(default)]
+    account_label: String,
+    message: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct UsageReport {
+    version: u8,
+    generated_at: String,
+    accounts: Vec<AccountSnapshot>,
+    errors: Vec<ReportError>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct DownloadProgress {
+    downloaded: u64,
+    total: Option<u64>,
+    stage: &'static str,
+}
+
+fn home_dir() -> Result<PathBuf> {
+    BaseDirs::new()
+        .map(|dirs| dirs.home_dir().to_path_buf())
+        .ok_or_else(|| anyhow!("home directory unavailable"))
+}
+
+fn qota_dir() -> Result<PathBuf> {
+    Ok(home_dir()?.join(".qota"))
+}
+fn config_path(value: Option<PathBuf>) -> Result<PathBuf> {
+    value
+        .or_else(|| env::var_os("QOTA_CONFIG").map(PathBuf::from))
+        .map(Ok)
+        .unwrap_or_else(|| Ok(qota_dir()?.join("config.json")))
+}
+fn output_path(value: Option<PathBuf>) -> Result<PathBuf> {
+    Ok(value.unwrap_or(home_dir()?.join(".podium").join("usage.json")))
+}
+fn now() -> String {
+    Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+}
+fn color(value: Color) -> Color {
+    if env::var_os("NO_COLOR").is_some() {
+        Color::Reset
+    } else {
+        value
+    }
+}
+
+fn secure_directory(path: &Path) -> Result<()> {
+    fs::create_dir_all(path).with_context(|| format!("create {}", path.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(())
+}
+
+fn write_secure(path: &Path, bytes: &[u8]) -> Result<()> {
+    let parent = path
+        .parent()
+        .ok_or_else(|| anyhow!("{} has no parent", path.display()))?;
+    secure_directory(parent)?;
+    let temporary = path.with_extension(format!("{}.tmp", std::process::id()));
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(&temporary)?;
+    file.write_all(bytes)?;
+    file.sync_all()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&temporary, fs::Permissions::from_mode(0o600))?;
+    }
+    fs::rename(temporary, path)?;
+    Ok(())
+}
+
+fn read_cpa_config(path: &Path) -> Result<CpaConfig> {
+    let stored: StoredConfig = serde_json::from_slice(
+        &fs::read(path).with_context(|| format!("read {}", path.display()))?,
+    )
+    .with_context(|| format!("{}: expected JSON object", path.display()))?;
+    if stored.management_key.is_empty() {
+        bail!("qota is not configured; run qota setup");
+    }
+    let url = stored
+        .cpa_url
+        .unwrap_or_else(|| DEFAULT_CPA_URL.to_string())
+        .trim_end_matches('/')
+        .to_string();
+    if url.is_empty() {
+        bail!("CLIProxyAPI URL must be a non-empty string");
+    }
+    Ok(CpaConfig {
+        url,
+        management_key: stored.management_key,
+        binary: stored.cpa_binary.map(PathBuf::from),
+        cpa_config_path: stored.cpa_config_path.map(PathBuf::from),
+    })
+}
+
+fn client(timeout_ms: u64) -> Result<Client> {
+    Client::builder()
+        .timeout(Duration::from_millis(timeout_ms))
+        .user_agent("qota/0.2")
+        .build()
+        .context("create HTTP client")
+}
+
+fn request_json(
+    _client: &Client,
+    provider: &str,
+    request: reqwest::blocking::RequestBuilder,
+) -> Result<Value> {
+    let response = request
+        .send()
+        .map_err(|error| ProviderError::new(provider, error.to_string()))?;
+    let status = response.status();
+    let text = response
+        .text()
+        .map_err(|error| ProviderError::new(provider, error.to_string()))?;
+    let value: Value = serde_json::from_str(&text)
+        .map_err(|_| ProviderError::new(provider, format!("invalid JSON response ({status})")))?;
+    if !status.is_success() {
+        let message = value
+            .pointer("/error/message")
+            .and_then(Value::as_str)
+            .or_else(|| value.get("message").and_then(Value::as_str))
+            .unwrap_or(&format!("request failed ({status})"))
+            .to_string();
+        bail!(ProviderError::new(provider, message));
+    }
+    Ok(value)
+}
+
+fn management_request(
+    client: &Client,
+    cpa: &CpaConfig,
+    path: &str,
+    body: Option<Value>,
+) -> Result<Value> {
+    let url = format!("{}{MANAGEMENT_PATH}{path}", cpa.url);
+    let request = match body {
+        Some(value) => client
+            .post(url)
+            .bearer_auth(&cpa.management_key)
+            .json(&value),
+        None => client.get(url).bearer_auth(&cpa.management_key),
+    };
+    request_json(client, "cliproxyapi", request)
+}
+
+fn string_at(value: &Value, paths: &[&str]) -> Option<String> {
+    paths.iter().find_map(|path| {
+        value
+            .pointer(path)
+            .and_then(Value::as_str)
+            .map(ToString::to_string)
+    })
+}
+
+fn normalize_accounts(payload: Value) -> Result<Vec<Account>> {
+    let files = payload
+        .get("files")
+        .and_then(Value::as_array)
+        .or_else(|| payload.as_array())
+        .ok_or_else(|| {
+            ProviderError::new(
+                "cliproxyapi",
+                "auth-files response contained no files array",
+            )
+        })?;
+    Ok(files
+        .iter()
+        .enumerate()
+        .map(|(index, raw)| {
+            let id = string_at(raw, &["/auth_index", "/authIndex", "/id", "/name"])
+                .unwrap_or_else(|| format!("account-{index}"));
+            let label = string_at(raw, &["/label", "/email", "/name", "/account"])
+                .unwrap_or_else(|| id.clone());
+            let provider = string_at(raw, &["/provider", "/type"])
+                .unwrap_or_default()
+                .to_lowercase();
+            let provider = match provider.as_str() {
+                "gemini" | "gemini-cli" => "gemini-cli".to_string(),
+                _ => provider,
+            };
+            let auth_index =
+                string_at(raw, &["/auth_index", "/authIndex"]).unwrap_or_else(|| id.clone());
+            Account {
+                id,
+                label,
+                provider,
+                auth_index,
+                raw: raw.clone(),
+            }
+        })
+        .collect())
+}
+
+fn api_call(
+    client: &Client,
+    cpa: &CpaConfig,
+    account: &Account,
+    method: &str,
+    url: &str,
+    headers: Value,
+    data: Option<String>,
+) -> Result<Value> {
+    let mut request = json!({ "auth_index": account.auth_index, "method": method, "url": url, "header": headers });
+    if let Some(data) = data {
+        request["data"] = Value::String(data);
+    }
+    let response = management_request(client, cpa, "/api-call", Some(request))?;
+    let status = response
+        .get("status_code")
+        .or_else(|| response.get("statusCode"))
+        .and_then(Value::as_u64)
+        .ok_or_else(|| {
+            ProviderError::new(
+                &account.provider,
+                "CLIProxyAPI api-call response missing status_code",
+            )
+        })?;
+    let mut body = response.get("body").cloned().unwrap_or_else(|| json!({}));
+    if let Some(text) = body.as_str() {
+        body = serde_json::from_str(text).map_err(|_| {
+            ProviderError::new(
+                &account.provider,
+                format!("CLIProxyAPI api-call returned invalid JSON ({status})"),
+            )
+        })?;
+    }
+    if !(200..300).contains(&status) {
+        let message = body
+            .pointer("/error/message")
+            .and_then(Value::as_str)
+            .or_else(|| body.get("message").and_then(Value::as_str))
+            .or_else(|| body.get("error").and_then(Value::as_str))
+            .map(ToString::to_string)
+            .unwrap_or_else(|| format!("upstream request failed ({status})"));
+        bail!(ProviderError::new(&account.provider, message));
+    }
+    Ok(body)
+}
+
+fn json_number(value: Option<&Value>) -> Option<f64> {
+    value
+        .and_then(Value::as_f64)
+        .filter(|number| number.is_finite())
+}
+fn json_iso(value: Option<&Value>) -> Option<String> {
+    let value = value?;
+    let milliseconds = value.as_i64().map(|number| {
+        if number < 1_000_000_000_000 {
+            number * 1000
+        } else {
+            number
+        }
+    });
+    if let Some(ms) = milliseconds {
+        return DateTime::<Utc>::from_timestamp_millis(ms)
+            .map(|date| date.to_rfc3339_opts(chrono::SecondsFormat::Millis, true));
+    }
+    value
+        .as_str()
+        .and_then(|text| DateTime::parse_from_rfc3339(text).ok())
+        .map(|date| {
+            date.to_utc()
+                .to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+        })
+}
+fn clamp(value: f64) -> f64 {
+    value.clamp(0.0, 100.0)
+}
+
+fn quota_window(
+    key: impl Into<String>,
+    label: impl Into<String>,
+    group: Option<String>,
+    efforts: Vec<String>,
+    remaining: Option<f64>,
+    used: Option<f64>,
+    reset: Option<String>,
+) -> QuotaWindow {
+    let percent_used = used
+        .or_else(|| remaining.map(|value| 100.0 - value))
+        .map(clamp);
+    let remaining_percent = remaining
+        .or_else(|| percent_used.map(|value| 100.0 - value))
+        .map(clamp);
+    QuotaWindow {
+        key: key.into(),
+        label: label.into(),
+        group,
+        efforts: (!efforts.is_empty()).then_some(efforts),
+        percent_used,
+        remaining_percent,
+        resets_at: reset,
+    }
+}
+
+fn parse_codex_usage(payload: &Value) -> Vec<QuotaWindow> {
+    let rate = payload
+        .get("rate_limit")
+        .or_else(|| payload.get("rateLimit"))
+        .unwrap_or(payload);
+    [
+        (
+            "5h",
+            "5 hour",
+            rate.get("primary_window")
+                .or_else(|| rate.get("primaryWindow"))
+                .or_else(|| rate.get("primary")),
+        ),
+        (
+            "7d",
+            "7 day",
+            rate.get("secondary_window")
+                .or_else(|| rate.get("secondaryWindow"))
+                .or_else(|| rate.get("secondary")),
+        ),
+    ]
+    .into_iter()
+    .filter_map(|(fallback_key, fallback_label, source)| {
+        source
+            .filter(|source| {
+                source.get("used_percent").is_some()
+                    || source.get("usedPercent").is_some()
+                    || source.get("utilization").is_some()
+                    || source.get("remaining_percent").is_some()
+                    || source.get("remainingPercent").is_some()
+                    || source.get("reset_at").is_some()
+                    || source.get("resets_at").is_some()
+                    || source.get("resetAt").is_some()
+            })
+            .map(|source| {
+                let seconds = json_number(
+                    source
+                        .get("limit_window_seconds")
+                        .or_else(|| source.get("limitWindowSeconds")),
+                );
+                let (key, label) = match seconds {
+                    Some(value) if value >= 6.0 * 24.0 * 3600.0 => ("7d", "7 day"),
+                    Some(value) if (4.0 * 3600.0..=6.0 * 3600.0).contains(&value) => {
+                        ("5h", "5 hour")
+                    }
+                    _ => (fallback_key, fallback_label),
+                };
+                quota_window(
+                    key,
+                    label,
+                    None,
+                    vec![],
+                    json_number(
+                        source
+                            .get("remaining_percent")
+                            .or_else(|| source.get("remainingPercent")),
+                    ),
+                    json_number(
+                        source
+                            .get("used_percent")
+                            .or_else(|| source.get("usedPercent"))
+                            .or_else(|| source.get("utilization")),
+                    ),
+                    json_iso(
+                        source
+                            .get("reset_at")
+                            .or_else(|| source.get("resets_at"))
+                            .or_else(|| source.get("resetAt")),
+                    ),
+                )
+            })
+    })
+    .collect()
+}
+
+fn jwt_account_id(account: &Account) -> Option<String> {
+    let token = string_at(&account.raw, &["/id_token", "/idToken"])?;
+    let payload = token.split('.').nth(1)?;
+    let bytes = URL_SAFE_NO_PAD.decode(payload).ok()?;
+    let value: Value = serde_json::from_slice(&bytes).ok()?;
+    string_at(
+        &value,
+        &[
+            "/chatgpt_account_id",
+            "/https:~1~1api.openai.com~1auth/chatgpt_account_id",
+        ],
+    )
+}
+
+fn fetch_codex_usage(
+    client: &Client,
+    cpa: &CpaConfig,
+    account: &Account,
+) -> Result<Vec<QuotaWindow>> {
+    let mut headers = json!({ "authorization": "Bearer $TOKEN$" });
+    if let Some(id) = jwt_account_id(account) {
+        headers["Chatgpt-Account-Id"] = Value::String(id);
+    }
+    let payload = api_call(client, cpa, account, "GET", CODEX_USAGE_URL, headers, None)?;
+    let windows = parse_codex_usage(&payload);
+    if windows.is_empty() {
+        bail!(ProviderError::new(
+            "codex",
+            "WHAM response contained no quota windows"
+        ));
+    }
+    Ok(windows)
+}
+
+fn quota_group(id: &str, label: &str) -> String {
+    let source = format!("{id} {label}").to_lowercase();
+    if source.contains("claude") || source.contains("gpt") {
+        "Claude/GPT".to_string()
+    } else {
+        "Gemini".to_string()
+    }
+}
+fn remove_effort(value: &str) -> String {
+    let trimmed = value.trim();
+    for suffix in [" (Low)", " (Medium)", " (High)", " (Thinking)"] {
+        if let Some(value) = trimmed.strip_suffix(suffix) {
+            return value.trim().to_string();
+        }
+    }
+    trimmed.to_string()
+}
+fn gemini_version(value: &str) -> Option<(u32, bool)> {
+    let parts: Vec<_> = value.split_whitespace().collect();
+    if parts.len() != 3 || !parts[0].eq_ignore_ascii_case("gemini") {
+        return None;
+    }
+    let mut version = parts[1].split('.');
+    let major: u32 = version.next()?.parse().ok()?;
+    let minor: u32 = version.next()?.parse().ok()?;
+    match parts[2].to_lowercase().as_str() {
+        "flash" => Some((major * 100 + minor, true)),
+        "pro" => Some((major * 100 + minor, false)),
+        _ => None,
+    }
+}
+fn effort(value: &Value, id: &str, display: &str) -> Option<String> {
+    string_at(value, &["/effort", "/reasoningEffort", "/reasoning_effort"])
+        .or_else(|| {
+            ["low", "medium", "high"]
+                .iter()
+                .find(|level| {
+                    display.to_lowercase().ends_with(&format!("({level})"))
+                        || id.to_lowercase().ends_with(&format!("-{level}"))
+                })
+                .map(|level| (*level).to_string())
+        })
+        .map(|value| value.to_lowercase())
+}
+fn quota_for_model<'a>(models: &'a serde_json::Map<String, Value>, id: &str) -> Option<&'a Value> {
+    models
+        .get(id)
+        .and_then(|value| value.get("quotaInfo").or_else(|| value.get("quota_info")))
+        .or_else(|| {
+            let stem = id.trim_end_matches(|character: char| {
+                character.is_ascii_alphabetic() || character == '-'
+            });
+            models
+                .iter()
+                .find(|(candidate, _)| {
+                    candidate.trim_end_matches(|character: char| {
+                        character.is_ascii_alphabetic() || character == '-'
+                    }) == stem
+                })
+                .and_then(|(_, value)| value.get("quotaInfo").or_else(|| value.get("quota_info")))
+        })
+}
+
+#[derive(Default)]
+struct ModelGroup {
+    group: String,
+    label: String,
+    ids: Vec<String>,
+    efforts: HashSet<String>,
+    quotas: Vec<Value>,
+    version: Option<(u32, bool)>,
+}
+
+fn parse_antigravity_usage(payload: &Value, catalog: &Value) -> Vec<QuotaWindow> {
+    let Some(models) = payload.get("models").and_then(Value::as_object) else {
+        return vec![];
+    };
+    let definitions = catalog
+        .get("models")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let mut groups: BTreeMap<String, ModelGroup> = BTreeMap::new();
+    for definition in definitions {
+        let id = string_at(&definition, &["/id", "/name"]).unwrap_or_default();
+        let display = string_at(
+            &definition,
+            &["/display_name", "/displayName", "/description"],
+        )
+        .unwrap_or_else(|| id.clone());
+        if id.is_empty() || display.is_empty() {
+            continue;
+        }
+        let group = quota_group(&id, &display);
+        let label = remove_effort(&display);
+        let key = format!("{group}:{label}");
+        let entry = groups.entry(key).or_insert_with(|| ModelGroup {
+            group: group.clone(),
+            label: label.clone(),
+            version: gemini_version(&label),
+            ..Default::default()
+        });
+        entry.ids.push(id.clone());
+        if let Some(levels) = definition
+            .pointer("/thinking/levels")
+            .and_then(Value::as_array)
+        {
+            for level in levels.iter().filter_map(Value::as_str) {
+                if matches!(level.to_lowercase().as_str(), "low" | "medium" | "high") {
+                    entry.efforts.insert(level.to_lowercase());
+                }
+            }
+        }
+        if let Some(level) = effort(&definition, &id, &display) {
+            entry.efforts.insert(level);
+        }
+        if let Some(quota) = quota_for_model(models, &id) {
+            entry.quotas.push(quota.clone());
+        }
+    }
+    let mut flashes: Vec<_> = groups
+        .iter()
+        .filter(|(_, item)| item.group == "Gemini" && item.version.is_some_and(|(_, flash)| flash))
+        .map(|(key, item)| (key.clone(), item.version.unwrap().0))
+        .collect();
+    flashes.sort_by_key(|item| std::cmp::Reverse(item.1));
+    let mut pros: Vec<_> = groups
+        .iter()
+        .filter(|(_, item)| item.group == "Gemini" && item.version.is_some_and(|(_, flash)| !flash))
+        .map(|(key, item)| (key.clone(), item.version.unwrap().0))
+        .collect();
+    pros.sort_by_key(|item| std::cmp::Reverse(item.1));
+    let current: HashSet<_> = flashes
+        .into_iter()
+        .take(2)
+        .chain(pros.into_iter().take(1))
+        .map(|(key, _)| key)
+        .collect();
+    groups
+        .into_iter()
+        .filter(|(key, item)| item.group == "Claude/GPT" || current.contains(key))
+        .map(|(key, item)| {
+            let remaining = item
+                .quotas
+                .iter()
+                .filter_map(|quota| {
+                    json_number(
+                        quota
+                            .get("remainingFraction")
+                            .or_else(|| quota.get("remaining_fraction"))
+                            .or_else(|| quota.get("remaining")),
+                    )
+                })
+                .reduce(f64::min)
+                .map(|value| value * 100.0);
+            let reset = item.quotas.iter().find_map(|quota| {
+                json_iso(
+                    quota
+                        .get("resetTime")
+                        .or_else(|| quota.get("reset_time"))
+                        .or_else(|| quota.get("resetsAt")),
+                )
+            });
+            let efforts = ["low", "medium", "high"]
+                .iter()
+                .filter(|value| item.efforts.contains(**value))
+                .map(|value| (*value).to_string())
+                .collect();
+            let mut window = quota_window(
+                key,
+                item.label,
+                Some(item.group),
+                efforts,
+                remaining,
+                None,
+                reset,
+            );
+            // Antigravity sends a remaining fraction, not a measured used percent.
+            // Do not turn a provider-reported 100% remaining value into a false
+            // claim that the account has used 0%.
+            window.percent_used = None;
+            window
+        })
+        .collect()
+}
+
+fn fetch_antigravity_usage(
+    client: &Client,
+    cpa: &CpaConfig,
+    account: &Account,
+) -> Result<Vec<QuotaWindow>> {
+    let metadata = json!({ "ideType": "ANTIGRAVITY" });
+    let headers = json!({ "authorization": "Bearer $TOKEN$", "content-type": "application/json", "user-agent": "antigravity/1.11.5 darwin/arm64", "client-metadata": metadata.to_string() });
+    let assist = api_call(
+        client,
+        cpa,
+        account,
+        "POST",
+        GOOGLE_LOAD_ASSIST_URL,
+        headers.clone(),
+        Some(json!({ "metadata": metadata }).to_string()),
+    )?;
+    let project = string_at(
+        &account.raw,
+        &["/project_id", "/projectId", "/metadata/project_id"],
+    )
+    .or_else(|| string_at(&assist, &["/cloudaicompanionProject/id"]))
+    .or_else(|| {
+        assist
+            .get("cloudaicompanionProject")
+            .and_then(Value::as_str)
+            .map(ToString::to_string)
+    })
+    .ok_or_else(|| {
+        ProviderError::new(
+            "antigravity",
+            "CLIProxyAPI credential has no Code Assist project",
+        )
+    })?;
+    let payload = api_call(
+        client,
+        cpa,
+        account,
+        "POST",
+        ANTIGRAVITY_MODELS_URL,
+        headers,
+        Some(json!({ "project": project }).to_string()),
+    )?;
+    let catalog = management_request(client, cpa, "/model-definitions/antigravity", None)?;
+    if !catalog.get("models").is_some_and(Value::is_array) {
+        bail!(ProviderError::new(
+            "antigravity",
+            "CLIProxyAPI model catalog contained no models"
+        ));
+    }
+    let windows = parse_antigravity_usage(&payload, &catalog);
+    if windows.is_empty() {
+        bail!(ProviderError::new(
+            "antigravity",
+            "fetchAvailableModels response contained no model quotas"
+        ));
+    }
+    Ok(windows)
+}
+
+fn fetch_account(client: &Client, cpa: &CpaConfig, account: &Account) -> Result<AccountSnapshot> {
+    let windows = match account.provider.as_str() {
+        "codex" => fetch_codex_usage(client, cpa, account),
+        "antigravity" => fetch_antigravity_usage(client, cpa, account),
+        _ => bail!(ProviderError::new(
+            &account.provider,
+            "provider quota unavailable through CLIProxyAPI"
+        )),
+    }?;
+    Ok(AccountSnapshot {
+        provider: account.provider.clone(),
+        account_id: account.id.clone(),
+        account_label: account.label.clone(),
+        fetched_at: now(),
+        windows,
+    })
+}
+
+fn record_account_result(
+    report: &mut UsageReport,
+    account: &Account,
+    result: Result<AccountSnapshot>,
+) {
+    match result {
+        Ok(snapshot) => report.accounts.push(snapshot),
+        Err(error) => {
+            let message = error.to_string();
+            report.errors.push(ReportError {
+                provider: account.provider.clone(),
+                account_id: account.id.clone(),
+                account_label: account.label.clone(),
+                message: message
+                    .strip_prefix(&format!("{}: ", account.provider))
+                    .unwrap_or(&message)
+                    .to_string(),
+            });
+        }
+    }
+}
+
+fn collect_usage(
+    config: &CpaConfig,
+    provider: Option<&str>,
+    timeout_ms: u64,
+) -> Result<UsageReport> {
+    if let Some(provider) = provider
+        && !matches!(provider, "codex" | "antigravity")
+    {
+        bail!("--provider must be codex or antigravity");
+    }
+    let client = client(timeout_ms)?;
+    let mut accounts =
+        normalize_accounts(management_request(&client, config, "/auth-files", None)?)?;
+    if let Some(provider) = provider {
+        accounts.retain(|account| account.provider == provider);
+    }
+    if accounts.is_empty() {
+        bail!("no accounts match requested provider");
+    }
+    let mut report = UsageReport {
+        version: FORMAT_VERSION,
+        generated_at: now(),
+        accounts: vec![],
+        errors: vec![],
+    };
+    for account in accounts {
+        let result = fetch_account(&client, config, &account);
+        record_account_result(&mut report, &account, result);
+    }
+    Ok(report)
+}
+
+fn format_percent(value: Option<f64>) -> String {
+    match value {
+        Some(value) if value.fract() == 0.0 => format!("{value:.0}%"),
+        Some(value) => format!("{value:.1}%"),
+        None => "unknown".to_string(),
+    }
+}
+fn format_usage(percent_used: Option<f64>, remaining_percent: Option<f64>) -> String {
+    if let Some(value) = percent_used {
+        format!("{} used", format_percent(Some(value)))
+    } else if let Some(value) = remaining_percent {
+        format!("provider reports {} remaining", format_percent(Some(value)))
+    } else {
+        "not reported".to_string()
+    }
+}
+fn format_reset(value: Option<&str>) -> String {
+    value
+        .and_then(|value| DateTime::parse_from_rfc3339(value).ok())
+        .map(|date| {
+            date.with_timezone(&Local)
+                .format("%Y-%m-%d %H:%M:%S %Z")
+                .to_string()
+        })
+        .unwrap_or_else(|| "unknown".to_string())
+}
+fn title(value: &str) -> String {
+    let mut chars = value.chars();
+    chars
+        .next()
+        .map(|first| first.to_uppercase().collect::<String>() + chars.as_str())
+        .unwrap_or_default()
+}
+fn human_report(report: &UsageReport) -> String {
+    let mut output = String::new();
+    for account in &report.accounts {
+        let label = if account
+            .account_label
+            .eq_ignore_ascii_case(&account.provider)
+        {
+            String::new()
+        } else {
+            format!(" ({})", account.account_label)
+        };
+        output.push_str(&format!("{}{}\n", title(&account.provider), label));
+        let mut previous_group = None;
+        for window in &account.windows {
+            if window.group != previous_group {
+                if let Some(group) = &window.group {
+                    output.push_str(&format!("  {group}\n"));
+                }
+                previous_group = window.group.clone();
+            }
+            let indent = if window.group.is_some() { "    " } else { "  " };
+            let efforts = window
+                .efforts
+                .as_ref()
+                .filter(|value| !value.is_empty())
+                .map(|value| {
+                    format!(
+                        "; efforts {}",
+                        value
+                            .iter()
+                            .map(|value| title(value))
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    )
+                })
+                .unwrap_or_default();
+            output.push_str(&format!(
+                "{indent}{}: {}; resets {}{}\n",
+                window.label,
+                format_usage(window.percent_used, window.remaining_percent),
+                format_reset(window.resets_at.as_deref()),
+                efforts
+            ));
+        }
+        if account.windows.is_empty() {
+            output.push_str("  No quota windows returned.\n");
+        }
+    }
+    for error in &report.errors {
+        output.push_str(&format!(
+            "{} ({}): {}\n",
+            title(&error.provider),
+            error.account_id,
+            error.message
+        ));
+    }
+    output
+}
+
+fn write_report(path: &Path, report: &UsageReport) -> Result<()> {
+    write_secure(
+        path,
+        format!("{}\n", serde_json::to_string_pretty(report)?).as_bytes(),
+    )
+}
+
+fn run_poll(
+    config: CpaConfig,
+    interval: u64,
+    once: bool,
+    json: bool,
+    provider: Option<String>,
+    output: PathBuf,
+    timeout: u64,
+) -> Result<()> {
+    let (shutdown_tx, shutdown_rx) = mpsc::channel();
+    ctrlc::set_handler(move || {
+        let _ = shutdown_tx.send(());
+    })
+    .context("install signal handler")?;
+    loop {
+        let report = collect_usage(&config, provider.as_deref(), timeout)?;
+        write_report(&output, &report)?;
+        if json {
+            println!("{}", serde_json::to_string(&report)?);
+        } else {
+            println!("Wrote {}", output.display());
+        }
+        if once {
+            return Ok(());
+        }
+        if shutdown_rx
+            .recv_timeout(Duration::from_secs(interval))
+            .is_ok()
+        {
+            return Ok(());
+        }
+    }
+}
+
+fn command_exists(command: &str) -> bool {
+    ProcessCommand::new(command)
+        .arg("--version")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success())
+}
+fn cpa_asset_name(version: &str) -> Result<String> {
+    let os = match env::consts::OS {
+        "macos" => "darwin",
+        "windows" => "windows",
+        other => other,
+    };
+    let arch = match env::consts::ARCH {
+        "aarch64" => "aarch64",
+        "x86_64" => "amd64",
+        other => bail!("CLIProxyAPI download unsupported architecture: {other}"),
+    };
+    Ok(format!(
+        "CLIProxyAPI_{version}_{os}_{arch}.{}",
+        if os == "windows" { "zip" } else { "tar.gz" }
+    ))
+}
+fn github_json(client: &Client, url: &str) -> Result<Value> {
+    request_json(
+        client,
+        "cliproxyapi",
+        client
+            .get(url)
+            .header("accept", "application/vnd.github+json"),
+    )
+}
+fn download_response(client: &Client, url: &str) -> Result<Response> {
+    client
+        .get(url)
+        .send()
+        .with_context(|| format!("download {url}"))?
+        .error_for_status()
+        .context("CLIProxyAPI download failed")
+}
+fn checksum(asset: &str, text: &str) -> Option<String> {
+    text.lines().find_map(|line| {
+        let mut parts = line.split_whitespace();
+        let hash = parts.next()?;
+        let name = parts.next()?.trim_start_matches('*');
+        (name == asset && hash.len() == 64).then(|| hash.to_lowercase())
+    })
+}
+
+fn download_cpa<F: FnMut(DownloadProgress)>(client: &Client, mut progress: F) -> Result<PathBuf> {
+    progress(DownloadProgress {
+        downloaded: 0,
+        total: None,
+        stage: "Checking CLIProxyAPI release",
+    });
+    let release = github_json(client, RELEASE_URL)?;
+    let version = release
+        .get("tag_name")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .trim_start_matches('v');
+    if version.is_empty() {
+        bail!("CLIProxyAPI release response missing version");
+    }
+    let asset_name = cpa_asset_name(version)?;
+    let assets = release
+        .get("assets")
+        .and_then(Value::as_array)
+        .ok_or_else(|| anyhow!("CLIProxyAPI release lacks assets"))?;
+    let asset_url = assets
+        .iter()
+        .find(|asset| asset.get("name").and_then(Value::as_str) == Some(&asset_name))
+        .and_then(|asset| asset.get("browser_download_url"))
+        .and_then(Value::as_str)
+        .ok_or_else(|| anyhow!("CLIProxyAPI release lacks {asset_name}"))?;
+    let checksum_url = assets
+        .iter()
+        .find(|asset| asset.get("name").and_then(Value::as_str) == Some("checksums.txt"))
+        .and_then(|asset| asset.get("browser_download_url"))
+        .and_then(Value::as_str)
+        .ok_or_else(|| anyhow!("CLIProxyAPI release lacks checksums.txt"))?;
+    let checksum_text = download_response(client, checksum_url)?.text()?;
+    let expected = checksum(&asset_name, &checksum_text)
+        .ok_or_else(|| anyhow!("CLIProxyAPI checksum missing for {asset_name}"))?;
+    let directory = qota_dir()?.join("cpa").join(version);
+    secure_directory(&directory)?;
+    let archive = directory.join(&asset_name);
+    let mut response = download_response(client, asset_url)?;
+    let total = response.content_length();
+    let mut file = File::create(&archive)?;
+    let mut hasher = Sha256::new();
+    let mut downloaded = 0u64;
+    let mut buffer = [0_u8; 64 * 1024];
+    progress(DownloadProgress {
+        downloaded,
+        total,
+        stage: "Downloading CLIProxyAPI",
+    });
+    loop {
+        let read = response.read(&mut buffer)?;
+        if read == 0 {
+            break;
+        }
+        file.write_all(&buffer[..read])?;
+        hasher.update(&buffer[..read]);
+        downloaded += read as u64;
+        progress(DownloadProgress {
+            downloaded,
+            total,
+            stage: "Downloading CLIProxyAPI",
+        });
+    }
+    file.sync_all()?;
+    progress(DownloadProgress {
+        downloaded,
+        total,
+        stage: "Verifying SHA-256",
+    });
+    let actual = format!("{:x}", hasher.finalize());
+    if actual != expected {
+        bail!("CLIProxyAPI checksum mismatch for {asset_name}");
+    }
+    progress(DownloadProgress {
+        downloaded,
+        total,
+        stage: "Extracting CLIProxyAPI",
+    });
+    let success = if env::consts::OS == "windows" {
+        ProcessCommand::new("powershell")
+            .args([
+                "-NoProfile",
+                "-Command",
+                &format!(
+                    "Expand-Archive -LiteralPath '{}' -DestinationPath '{}' -Force",
+                    archive.display(),
+                    directory.display()
+                ),
+            ])
+            .status()?
+            .success()
+    } else {
+        ProcessCommand::new("tar")
+            .args([
+                "-xzf",
+                archive.to_string_lossy().as_ref(),
+                "-C",
+                directory.to_string_lossy().as_ref(),
+            ])
+            .status()?
+            .success()
+    };
+    if !success {
+        bail!("CLIProxyAPI archive extraction failed");
+    }
+    let binary = find_binary(&directory)?
+        .ok_or_else(|| anyhow!("CLIProxyAPI archive contained no executable"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&binary, fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(binary)
+}
+fn find_binary(directory: &Path) -> Result<Option<PathBuf>> {
+    for entry in fs::read_dir(directory)? {
+        let entry = entry?;
+        let path = entry.path();
+        if path.is_dir() {
+            if let Some(path) = find_binary(&path)? {
+                return Ok(Some(path));
+            }
+        } else if matches!(
+            path.file_name().and_then(|name| name.to_str()),
+            Some("CLIProxyAPI")
+                | Some("cli-proxy-api")
+                | Some("CLIProxyAPI.exe")
+                | Some("cli-proxy-api.exe")
+        ) {
+            return Ok(Some(path));
+        }
+    }
+    Ok(None)
+}
+fn random_key() -> Result<String> {
+    let mut bytes = [0_u8; 32];
+    getrandom::fill(&mut bytes).map_err(|error| anyhow!("generate local secret: {error}"))?;
+    Ok(bytes.iter().map(|byte| format!("{byte:02x}")).collect())
+}
+fn sidecar_running() -> bool {
+    TcpStream::connect_timeout(
+        &"127.0.0.1:8317".parse().unwrap(),
+        Duration::from_millis(250),
+    )
+    .is_ok()
+}
+
+fn write_cpa_files(path: &Path, existing: Option<&CpaConfig>, binary: &Path) -> Result<CpaConfig> {
+    let directory = path
+        .parent()
+        .ok_or_else(|| anyhow!("config path has no parent"))?;
+    secure_directory(directory)?;
+    let auth = directory.join("auth");
+    secure_directory(&auth)?;
+    let key = existing
+        .map(|config| config.management_key.clone())
+        .unwrap_or(random_key()?);
+    let cpa_path = directory.join("cliproxyapi.yaml");
+    let yaml = format!(
+        "host: \"127.0.0.1\"\nport: 8317\nremote-management:\n  allow-remote: false\n  secret-key: \"{key}\"\n  disable-control-panel: true\nauth-dir: \"{}\"\napi-keys: []\n",
+        auth.display()
+    );
+    write_secure(&cpa_path, yaml.as_bytes())?;
+    let stored = StoredConfig {
+        cpa_url: Some(DEFAULT_CPA_URL.to_string()),
+        management_key: key.clone(),
+        cpa_binary: Some(binary.display().to_string()),
+        cpa_config_path: Some(cpa_path.display().to_string()),
+    };
+    write_secure(
+        path,
+        format!("{}\n", serde_json::to_string_pretty(&stored)?).as_bytes(),
+    )?;
+    Ok(CpaConfig {
+        url: DEFAULT_CPA_URL.to_string(),
+        management_key: key,
+        binary: Some(binary.to_path_buf()),
+        cpa_config_path: Some(cpa_path),
+    })
+}
+
+fn forward_oauth_lines<R: Read + Send + 'static>(stream: R, sender: mpsc::Sender<String>) {
+    thread::spawn(move || {
+        for line in BufReader::new(stream).lines().map_while(|line| line.ok()) {
+            let _ = sender.send(line);
+        }
+    });
+}
+
+fn spawn_login(
+    binary: &Path,
+    cpa_path: &Path,
+    provider: &str,
+) -> Result<(Child, ChildStdin, mpsc::Receiver<String>)> {
+    let mut child = ProcessCommand::new(binary)
+        .args([
+            "-config",
+            cpa_path.to_string_lossy().as_ref(),
+            &format!("-{provider}-login"),
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .with_context(|| format!("start {provider} OAuth"))?;
+    let stdin = child
+        .stdin
+        .take()
+        .ok_or_else(|| anyhow!("{provider} OAuth stdin unavailable"))?;
+    let (sender, receiver) = mpsc::channel();
+    if let Some(stdout) = child.stdout.take() {
+        forward_oauth_lines(stdout, sender.clone());
+    }
+    if let Some(stderr) = child.stderr.take() {
+        forward_oauth_lines(stderr, sender.clone());
+    }
+    Ok((child, stdin, receiver))
+}
+
+fn safe_oauth_line(value: &str) -> String {
+    let lowered = value.to_lowercase();
+    if [
+        "token",
+        "authorization",
+        "secret",
+        "cookie",
+        "api-key",
+        "api_key",
+    ]
+    .iter()
+    .any(|needle| lowered.contains(needle))
+    {
+        "Sensitive provider output hidden".to_string()
+    } else {
+        value.chars().take(160).collect()
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OAuthPhase {
+    Starting,
+    Browser,
+    Callback,
+    Prompt,
+}
+
+fn oauth_phase(logs: &[String], has_input: bool) -> OAuthPhase {
+    if has_input
+        || logs.iter().any(|line| {
+            let line = line.to_lowercase();
+            line.contains("enter ") || line.contains("type ") || line.contains("prompt")
+        })
+    {
+        return OAuthPhase::Prompt;
+    }
+    if logs.iter().any(|line| {
+        let line = line.to_lowercase();
+        line.contains("callback")
+            || line.contains("redirect received")
+            || line.contains("authorization complete")
+    }) {
+        return OAuthPhase::Callback;
+    }
+    if logs.iter().any(|line| {
+        let line = line.to_lowercase();
+        line.contains("browser") || line.contains("open http") || line.contains("visit http")
+    }) {
+        return OAuthPhase::Browser;
+    }
+    OAuthPhase::Starting
+}
+
+fn oauth_message(phase: OAuthPhase) -> &'static str {
+    match phase {
+        OAuthPhase::Starting => "Starting local OAuth service…",
+        OAuthPhase::Browser => "Browser login opened. Approve the provider account.",
+        OAuthPhase::Callback => "Approval received. Waiting for local callback to finish.",
+        OAuthPhase::Prompt => "Provider requested a reply. Type it below, then press Enter.",
+    }
+}
+
+fn oauth_log_style(line: &str) -> Style {
+    let lowered = line.to_lowercase();
+    if lowered.contains("hidden") || lowered.contains("error") || lowered.contains("failed") {
+        Style::default().fg(color(Color::Red))
+    } else if lowered.contains("browser") || lowered.contains("http") {
+        Style::default().fg(color(Color::Cyan))
+    } else if lowered.contains("complete") || lowered.contains("success") {
+        Style::default().fg(color(Color::Green))
+    } else {
+        Style::default().fg(color(Color::DarkGray))
+    }
+}
+fn start_cpa(binary: &Path, cpa_path: &Path) -> Result<u32> {
+    let child = ProcessCommand::new(binary)
+        .args(["-config", cpa_path.to_string_lossy().as_ref()])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()?;
+    Ok(child.id())
+}
+
+#[derive(Clone)]
+struct SetupSelection {
+    codex: bool,
+    antigravity: bool,
+    cursor: usize,
+}
+impl Default for SetupSelection {
+    fn default() -> Self {
+        Self {
+            codex: true,
+            antigravity: true,
+            cursor: 0,
+        }
+    }
+}
+impl SetupSelection {
+    fn providers(&self) -> Vec<&'static str> {
+        [
+            self.codex.then_some("codex"),
+            self.antigravity.then_some("antigravity"),
+        ]
+        .into_iter()
+        .flatten()
+        .collect()
+    }
+}
+
+const SETUP_STEPS: [&str; 5] = [
+    "Choose provider",
+    "Install backend",
+    "Sign in",
+    "Verify quota",
+    "Done",
+];
+
+fn setup_stepper(active: usize) -> Line<'static> {
+    let mut spans = vec![];
+    for (index, step) in SETUP_STEPS.iter().enumerate() {
+        let (glyph, style) = if index < active {
+            ("\u{2713}", Style::default().fg(c_ok()))
+        } else if index == active {
+            (
+                "\u{25b8}",
+                Style::default().fg(c_info()).add_modifier(Modifier::BOLD),
+            )
+        } else {
+            ("\u{b7}", Style::default().fg(c_meta()))
+        };
+        spans.push(Span::styled(format!("{glyph} "), style));
+        spans.push(Span::styled(
+            (*step).to_string(),
+            if index == active {
+                Style::default().fg(c_bright()).add_modifier(Modifier::BOLD)
+            } else if index < active {
+                Style::default().fg(c_ok())
+            } else {
+                Style::default().fg(c_meta())
+            },
+        ));
+        if index < SETUP_STEPS.len() - 1 {
+            spans.push(Span::styled(" \u{203a} ", Style::default().fg(c_track())));
+        }
+    }
+    Line::from(spans)
+}
+
+/// Draws the shared setup chrome (wordmark, stepper, footer) and returns the content area.
+fn setup_chrome(frame: &mut Frame, subtitle: &str, active: usize, hints: &[(&str, &str)]) -> Rect {
+    let area = frame.area();
+    let rows = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(1),
+            Constraint::Length(1),
+            Constraint::Length(1),
+            Constraint::Min(0),
+            Constraint::Length(1),
+        ])
+        .split(area);
+    frame.render_widget(
+        Paragraph::new(Line::from(vec![
+            Span::styled(
+                "\u{25aa} QOTA",
+                Style::default().fg(c_accent()).add_modifier(Modifier::BOLD),
+            ),
+            Span::raw("  "),
+            Span::styled(subtitle.to_string(), Style::default().fg(c_faint())),
+        ])),
+        rows[0],
+    );
+    frame.render_widget(Paragraph::new(setup_stepper(active)), rows[1]);
+    let mut hint_spans = vec![];
+    for (key, label) in hints {
+        hint_spans.push(Span::styled(
+            *key,
+            Style::default().fg(c_accent()).add_modifier(Modifier::BOLD),
+        ));
+        hint_spans.push(Span::styled(
+            format!(" {label}   "),
+            Style::default().fg(c_meta()),
+        ));
+    }
+    frame.render_widget(Paragraph::new(Line::from(hint_spans)), rows[4]);
+    rows[3]
+}
+
+fn draw_setup_select(frame: &mut Frame, selection: &SetupSelection) {
+    let area = setup_chrome(
+        frame,
+        "Setup \u{b7} choose provider",
+        0,
+        &[
+            ("\u{2191}\u{2193}", "Select"),
+            ("Space", "Toggle"),
+            ("Enter", "Continue"),
+            ("Esc", "Cancel"),
+        ],
+    );
+    let rows = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(1),
+            Constraint::Length(2),
+            Constraint::Length(8),
+            Constraint::Min(0),
+        ])
+        .split(area);
+    frame.render_widget(
+        Paragraph::new(Line::from(Span::styled(
+            "Choose a provider",
+            Style::default().fg(c_bright()).add_modifier(Modifier::BOLD),
+        ))),
+        rows[0],
+    );
+    frame.render_widget(
+        Paragraph::new(Line::from(Span::styled(
+            "Select with \u{2191} \u{2193}, Space to toggle, Enter to continue. Nothing is downloaded and no browser opens until you confirm.",
+            Style::default().fg(c_meta()),
+        )))
+        .wrap(Wrap { trim: false }),
+        rows[1],
+    );
+    let cards = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([Constraint::Ratio(1, 2), Constraint::Ratio(1, 2)])
+        .split(rows[2]);
+    let providers = [
+        (
+            "Codex",
+            selection.codex,
+            "OpenAI Codex usage via local backend",
+            "Local CLI backend \u{b7} OAuth sign-in",
+        ),
+        (
+            "Antigravity",
+            selection.antigravity,
+            "Google Antigravity model quotas",
+            "Local CLI backend \u{b7} OAuth sign-in",
+        ),
+    ];
+    for (index, (name, checked, description, meta)) in providers.into_iter().enumerate() {
+        let focused = selection.cursor == index;
+        let block = Block::default()
+            .borders(Borders::ALL)
+            .border_style(Style::default().fg(if focused { c_accent() } else { c_hair() }));
+        let inner = block.inner(cards[index]);
+        frame.render_widget(block, cards[index]);
+        let lines = vec![
+            Line::from(vec![
+                Span::styled(
+                    if focused { "\u{203a} " } else { "  " },
+                    Style::default().fg(c_accent()),
+                ),
+                Span::styled(
+                    if checked { "[x] " } else { "[ ] " },
+                    Style::default().fg(if checked { c_accent() } else { c_meta() }),
+                ),
+                badge(name),
+            ]),
+            Line::from(""),
+            Line::from(Span::styled(
+                description.to_string(),
+                Style::default().fg(c_dim()),
+            )),
+            Line::from(Span::styled(
+                meta.to_string(),
+                Style::default().fg(c_faint()),
+            )),
+        ];
+        frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
+    }
+}
+fn centered_rect(width: u16, height: u16, area: ratatui::layout::Rect) -> ratatui::layout::Rect {
+    let horizontal = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([
+            Constraint::Percentage((100 - width) / 2),
+            Constraint::Percentage(width),
+            Constraint::Percentage((100 - width) / 2),
+        ])
+        .split(area);
+    Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Percentage((100 - height) / 2),
+            Constraint::Percentage(height),
+            Constraint::Percentage((100 - height) / 2),
+        ])
+        .split(horizontal[1])[1]
+}
+fn draw_setup_progress<B: Backend>(
+    terminal: &mut Terminal<B>,
+    progress: DownloadProgress,
+) -> Result<()> {
+    terminal.draw(|frame| draw_setup_download(frame, progress))?;
+    Ok(())
+}
+
+const DOWNLOAD_STAGES: [&str; 4] = [
+    "Checking CLIProxyAPI release",
+    "Downloading CLIProxyAPI",
+    "Verifying SHA-256",
+    "Extracting CLIProxyAPI",
+];
+
+fn draw_setup_download(frame: &mut Frame, progress: DownloadProgress) {
+    let area = setup_chrome(
+        frame,
+        "Setup \u{b7} install local backend",
+        1,
+        &[("Esc", "Cancel")],
+    );
+    let ratio = progress
+        .total
+        .map(|total| {
+            if total == 0 {
+                0.0
+            } else {
+                progress.downloaded as f64 / total as f64
+            }
+        })
+        .unwrap_or(0.0);
+    let active = DOWNLOAD_STAGES
+        .iter()
+        .position(|stage| *stage == progress.stage)
+        .unwrap_or(0);
+
+    let rows = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(1),
+            Constraint::Length(1),
+            Constraint::Length(4),
+            Constraint::Length(1),
+            Constraint::Length(1),
+            Constraint::Min(0),
+        ])
+        .split(area);
+    frame.render_widget(
+        Paragraph::new(Line::from(Span::styled(
+            "Installing local backend",
+            Style::default().fg(c_bright()).add_modifier(Modifier::BOLD),
+        ))),
+        rows[0],
+    );
+    let stage_lines: Vec<Line> = DOWNLOAD_STAGES
+        .iter()
+        .enumerate()
+        .map(|(index, stage)| {
+            let (glyph, style) = if index < active {
+                ("\u{2713}", Style::default().fg(c_ok()))
+            } else if index == active {
+                (
+                    "\u{25b8}",
+                    Style::default().fg(c_info()).add_modifier(Modifier::BOLD),
+                )
+            } else {
+                ("\u{b7}", Style::default().fg(c_meta()))
+            };
+            Line::from(vec![
+                Span::styled(format!("{glyph} "), style),
+                Span::styled((*stage).to_string(), style),
+            ])
+        })
+        .collect();
+    frame.render_widget(Paragraph::new(stage_lines), rows[2]);
+    frame.render_widget(
+        Paragraph::new(Line::from(text_bar(
+            ratio,
+            rows[3].width as usize,
+            c_info(),
+        ))),
+        rows[3],
+    );
+    let detail = match progress.total {
+        Some(total) => format!(
+            "{:.0}%   {} / {}",
+            ratio.clamp(0.0, 1.0) * 100.0,
+            bytes(progress.downloaded),
+            bytes(total)
+        ),
+        None => bytes(progress.downloaded),
+    };
+    frame.render_widget(
+        Paragraph::new(Line::from(Span::styled(
+            detail,
+            Style::default().fg(c_meta()),
+        ))),
+        rows[4],
+    );
+}
+fn bytes(value: u64) -> String {
+    if value >= 1024 * 1024 {
+        format!("{:.1} MiB", value as f64 / (1024.0 * 1024.0))
+    } else if value >= 1024 {
+        format!("{:.1} KiB", value as f64 / 1024.0)
+    } else {
+        format!("{value} B")
+    }
+}
+
+fn select_providers_tui(terminal: &mut AppTerminal) -> Result<Option<SetupSelection>> {
+    let mut selection = SetupSelection::default();
+    loop {
+        terminal.draw(|frame| draw_setup_select(frame, &selection))?;
+        if let Event::Key(key) = event::read()? {
+            if key.kind != KeyEventKind::Press {
+                continue;
+            }
+            match key.code {
+                KeyCode::Up | KeyCode::Char('k') => {
+                    selection.cursor = selection.cursor.saturating_sub(1)
+                }
+                KeyCode::Down | KeyCode::Char('j') => {
+                    selection.cursor = (selection.cursor + 1).min(1)
+                }
+                KeyCode::Char(' ') => {
+                    if selection.cursor == 0 {
+                        selection.codex = !selection.codex
+                    } else {
+                        selection.antigravity = !selection.antigravity
+                    }
+                }
+                KeyCode::Enter => {
+                    if selection.providers().is_empty() {
+                        continue;
+                    }
+                    return Ok(Some(selection));
+                }
+                KeyCode::Esc | KeyCode::Char('q') => {
+                    return Ok(None);
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+fn oauth_step(label: &str, position: usize, active: usize) -> Line<'static> {
+    let (icon, style) = if position < active {
+        ("\u{2713}", Style::default().fg(c_ok()))
+    } else if position == active {
+        (
+            "\u{25d0}",
+            Style::default().fg(c_info()).add_modifier(Modifier::BOLD),
+        )
+    } else {
+        ("\u{b7}", Style::default().fg(c_meta()))
+    };
+    Line::from(vec![
+        Span::styled(format!("{icon} "), style),
+        Span::styled(label.to_string(), style),
+    ])
+}
+
+fn draw_oauth_tui(frame: &mut Frame, provider: &str, logs: &[String], input: &str) {
+    let phase = oauth_phase(logs, !input.is_empty());
+    let active = match phase {
+        OAuthPhase::Starting => 0,
+        OAuthPhase::Browser | OAuthPhase::Prompt => 2,
+        OAuthPhase::Callback => 3,
+    };
+    let area = setup_chrome(
+        frame,
+        &format!("Setup \u{b7} {}", title(provider)),
+        2,
+        &[("Esc", "Cancel safely")],
+    );
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(2),
+            Constraint::Length(4),
+            Constraint::Min(4),
+            Constraint::Length(4),
+        ])
+        .split(area);
+    frame.render_widget(
+        Paragraph::new(Text::from(vec![
+            Line::from(Span::styled(
+                format!("Signing in to {}", title(provider)),
+                Style::default().fg(c_bright()).add_modifier(Modifier::BOLD),
+            )),
+            Line::from(Span::styled(
+                oauth_message(phase),
+                Style::default().fg(c_info()),
+            )),
+        ])),
+        chunks[0],
+    );
+    frame.render_widget(
+        Paragraph::new(Text::from(vec![
+            oauth_step("Start local authentication", 0, active),
+            oauth_step("Open browser login", 1, active),
+            oauth_step("Approve provider account", 2, active),
+            oauth_step("Receive local callback", 3, active),
+        ])),
+        chunks[1],
+    );
+    let output = if logs.is_empty() {
+        vec![Line::from(Span::styled(
+            "Waiting for CLIProxyAPI\u{2026}",
+            Style::default().fg(c_meta()),
+        ))]
+    } else {
+        logs.iter()
+            .map(|line| {
+                Line::from(vec![
+                    Span::styled("\u{203a} ", Style::default().fg(c_accent())),
+                    Span::styled(line.clone(), oauth_log_style(line)),
+                ])
+            })
+            .collect()
+    };
+    frame.render_widget(
+        Paragraph::new(Text::from(output))
+            .block(
+                Block::default()
+                    .borders(Borders::TOP)
+                    .border_style(Style::default().fg(c_hair()))
+                    .title(Span::styled(
+                        " Provider status ",
+                        Style::default().fg(c_meta()),
+                    )),
+            )
+            .wrap(Wrap { trim: false }),
+        chunks[2],
+    );
+    let masked = "\u{2022}".repeat(input.chars().count());
+    frame.render_widget(
+        Paragraph::new(Text::from(vec![
+            Line::from(vec![
+                Span::styled("\u{203a} ", Style::default().fg(c_accent())),
+                Span::styled(masked, Style::default().fg(c_text())),
+            ]),
+            Line::from(Span::styled(
+                "Type reply for a provider prompt; Enter sends. Esc cancels. Input stays masked.",
+                Style::default().fg(c_faint()),
+            )),
+        ]))
+        .block(
+            Block::default()
+                .borders(Borders::TOP)
+                .border_style(Style::default().fg(c_hair()))
+                .title(Span::styled(" Typed input ", Style::default().fg(c_meta()))),
+        ),
+        chunks[3],
+    );
+}
+
+fn run_login_tui(
+    terminal: &mut AppTerminal,
+    binary: &Path,
+    cpa_path: &Path,
+    provider: &str,
+) -> Result<()> {
+    let (mut child, mut stdin, receiver) = spawn_login(binary, cpa_path, provider)?;
+    let mut logs = vec![format!("Launching {provider} OAuth…")];
+    let mut input = String::new();
+    loop {
+        while let Ok(line) = receiver.try_recv() {
+            logs.push(safe_oauth_line(&line));
+            if logs.len() > 8 {
+                logs.remove(0);
+            }
+        }
+        terminal.draw(|frame| draw_oauth_tui(frame, provider, &logs, &input))?;
+        if let Some(exit) = child.try_wait()? {
+            if exit.success() {
+                return Ok(());
+            }
+            bail!(
+                "{provider} OAuth exited {}",
+                exit.code()
+                    .map_or("without exit code".to_string(), |code| code.to_string())
+            );
+        }
+        if !event::poll(Duration::from_millis(125))? {
+            continue;
+        }
+        if let Event::Key(key) = event::read()? {
+            if key.kind != KeyEventKind::Press {
+                continue;
+            }
+            match key.code {
+                KeyCode::Char(character) => input.push(character),
+                KeyCode::Backspace => {
+                    input.pop();
+                }
+                KeyCode::Enter => {
+                    if !input.is_empty() {
+                        stdin.write_all(input.as_bytes())?;
+                        stdin.write_all(b"\n")?;
+                        stdin.flush()?;
+                        logs.push("Typed reply sent to CLIProxyAPI.".to_string());
+                        input.clear();
+                    }
+                }
+                KeyCode::Esc => {
+                    let _ = child.kill();
+                    bail!("{provider} OAuth cancelled");
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+fn selection_from_providers(providers: Vec<String>) -> SetupSelection {
+    SetupSelection {
+        codex: providers.iter().any(|value| value == "codex"),
+        antigravity: providers.iter().any(|value| value == "antigravity"),
+        cursor: 0,
+    }
+}
+
+fn prepare_setup<F: FnMut(DownloadProgress)>(config_path: &Path, progress: F) -> Result<CpaConfig> {
+    let existing = config_path
+        .exists()
+        .then(|| read_cpa_config(config_path))
+        .transpose()?;
+    let cpa_candidate = env::var_os("QOTA_CPA_BIN")
+        .map(PathBuf::from)
+        .or_else(|| existing.as_ref().and_then(|value| value.binary.clone()))
+        .filter(|path| path.exists());
+    let binary = if let Some(binary) = cpa_candidate {
+        binary
+    } else if command_exists("cli-proxy-api") {
+        PathBuf::from("cli-proxy-api")
+    } else if command_exists("cliproxy") {
+        PathBuf::from("cliproxy")
+    } else {
+        download_cpa(&client(60_000)?, progress)?
+    };
+    write_cpa_files(config_path, existing.as_ref(), &binary)
+}
+
+fn cpa_paths(cpa: &CpaConfig) -> Result<(&Path, &Path)> {
+    Ok((
+        cpa.binary
+            .as_deref()
+            .ok_or_else(|| anyhow!("CLIProxyAPI binary missing"))?,
+        cpa.cpa_config_path
+            .as_deref()
+            .ok_or_else(|| anyhow!("CPA config path missing"))?,
+    ))
+}
+
+fn finish_setup(cpa: &CpaConfig) -> Result<String> {
+    let (binary, cpa_path) = cpa_paths(cpa)?;
+    if sidecar_running() {
+        Ok("CLIProxyAPI already running. Qota is ready.".to_string())
+    } else {
+        Ok(format!(
+            "CLIProxyAPI started ({}). Qota is ready.",
+            start_cpa(binary, cpa_path)?
+        ))
+    }
+}
+
+fn run_login_plain(binary: &Path, cpa_path: &Path, provider: &str) -> Result<()> {
+    let status = ProcessCommand::new(binary)
+        .args([
+            "-config",
+            cpa_path.to_string_lossy().as_ref(),
+            &format!("-{provider}-login"),
+        ])
+        .status()?;
+    if status.success() {
+        Ok(())
+    } else {
+        bail!(
+            "{provider} OAuth exited {}",
+            status
+                .code()
+                .map_or("without exit code".to_string(), |code| code.to_string())
+        )
+    }
+}
+
+fn setup_tui(
+    terminal: &mut AppTerminal,
+    config_path: &Path,
+    forced: Option<Vec<String>>,
+) -> Result<Option<String>> {
+    let selection = match forced {
+        Some(providers) => selection_from_providers(providers),
+        None => match select_providers_tui(terminal)? {
+            Some(selection) => selection,
+            None => return Ok(None),
+        },
+    };
+    let cpa = prepare_setup(config_path, |progress| {
+        draw_setup_progress(terminal, progress).unwrap_or(())
+    })?;
+    let cpa_path = cpa
+        .cpa_config_path
+        .as_ref()
+        .ok_or_else(|| anyhow!("CPA config path missing"))?;
+    let binary = cpa
+        .binary
+        .as_ref()
+        .ok_or_else(|| anyhow!("CLIProxyAPI binary missing"))?;
+    for provider in selection.providers() {
+        run_login_tui(terminal, binary, cpa_path, provider)?;
+    }
+    Ok(Some(finish_setup(&cpa)?))
+}
+
+fn setup_interactive(config_path: PathBuf, forced: Option<Vec<String>>) -> Result<()> {
+    if !io::stdout().is_terminal() {
+        let Some(providers) = forced else {
+            bail!("qota setup needs an interactive terminal; use --providers for automation");
+        };
+        let selection = selection_from_providers(providers);
+        let mut previous_stage = "";
+        let cpa = prepare_setup(&config_path, |progress| {
+            if progress.stage != previous_stage {
+                eprintln!("{}", progress.stage);
+                previous_stage = progress.stage;
+            }
+        })?;
+        let (binary, cpa_path) = cpa_paths(&cpa)?;
+        for provider in selection.providers() {
+            run_login_plain(binary, cpa_path, provider)?;
+        }
+        println!("{}", finish_setup(&cpa)?);
+        return Ok(());
+    }
+    enable_raw_mode()?;
+    let mut stdout = io::stdout();
+    execute!(stdout, EnterAlternateScreen)?;
+    let backend = CrosstermBackend::new(stdout);
+    let mut terminal = Terminal::new(backend)?;
+    let result = setup_tui(&mut terminal, &config_path, forced);
+    disable_raw_mode()?;
+    execute!(terminal.backend_mut(), LeaveAlternateScreen)?;
+    terminal.show_cursor()?;
+    if let Some(message) = result? {
+        println!("{message}");
+    }
+    Ok(())
+}
+
+// ===== Qota dashboard palette (design tokens; NO_COLOR aware via color()) =====
+fn rgb(r: u8, g: u8, b: u8) -> Color {
+    color(Color::Rgb(r, g, b))
+}
+fn c_accent() -> Color {
+    rgb(0x4e, 0xc9, 0xb8)
+}
+fn c_ok() -> Color {
+    rgb(0x4e, 0xc9, 0xb8)
+}
+fn c_warn() -> Color {
+    rgb(0xe0, 0xa5, 0x4a)
+}
+fn c_err() -> Color {
+    rgb(0xe2, 0x66, 0x5e)
+}
+fn c_info() -> Color {
+    rgb(0x56, 0xc2, 0xd6)
+}
+fn c_meta() -> Color {
+    rgb(0x7d, 0x85, 0x8b)
+}
+fn c_text() -> Color {
+    rgb(0xdf, 0xe4, 0xe8)
+}
+fn c_bright() -> Color {
+    rgb(0xee, 0xf2, 0xf4)
+}
+fn c_dim() -> Color {
+    rgb(0xc3, 0xca, 0xcf)
+}
+fn c_faint() -> Color {
+    rgb(0x6b, 0x72, 0x78)
+}
+fn c_track() -> Color {
+    rgb(0x23, 0x2a, 0x30)
+}
+fn c_sel_bg() -> Color {
+    rgb(0x18, 0x20, 0x26)
+}
+fn c_hair() -> Color {
+    rgb(0x23, 0x2a, 0x30)
+}
+fn c_focus() -> Color {
+    rgb(0x2f, 0x6f, 0x6a)
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Health {
+    Live,
+    Partial,
+    Error,
+}
+fn health_color(health: Health) -> Color {
+    match health {
+        Health::Live => c_ok(),
+        Health::Partial => c_warn(),
+        Health::Error => c_err(),
+    }
+}
+fn health_sym(health: Health) -> &'static str {
+    match health {
+        Health::Live => "\u{25cf}",    // ●
+        Health::Partial => "\u{25d0}", // ◐
+        Health::Error => "\u{25b2}",   // ▲
+    }
+}
+fn status_text(health: Health) -> &'static str {
+    match health {
+        Health::Live => "Live data",
+        Health::Partial => "Partial provider data",
+        Health::Error => "Last fetch failed",
+    }
+}
+
+fn snapshot_health(snapshot: &AccountSnapshot) -> Health {
+    if snapshot
+        .windows
+        .iter()
+        .any(|window| window.percent_used.is_some() || window.remaining_percent.is_some())
+    {
+        Health::Live
+    } else {
+        Health::Partial
+    }
+}
+
+fn threshold_color(used: f64) -> Color {
+    if used >= 85.0 {
+        c_err()
+    } else if used >= 60.0 {
+        c_warn()
+    } else {
+        c_ok()
+    }
+}
+fn band_label(used: f64) -> &'static str {
+    if used >= 85.0 {
+        "critical"
+    } else if used >= 60.0 {
+        "warning"
+    } else {
+        "healthy"
+    }
+}
+fn fmt_pct(value: f64) -> String {
+    if value.fract() == 0.0 {
+        format!("{value:.0}%")
+    } else {
+        format!("{value:.1}%")
+    }
+}
+
+// Truthful state text: measured shows used+remaining; remaining-only never derives used.
+fn window_state_text(window: &QuotaWindow) -> String {
+    if let Some(used) = window.percent_used {
+        format!(
+            "{} used \u{b7} {} remaining",
+            fmt_pct(used),
+            fmt_pct(100.0 - used)
+        )
+    } else if let Some(remaining) = window.remaining_percent {
+        format!("Provider reports {} remaining", fmt_pct(remaining))
+    } else {
+        "Usage not reported by provider".to_string()
+    }
+}
+
+fn reset_label(value: Option<&str>) -> Option<String> {
+    let parsed = DateTime::parse_from_rfc3339(value?)
+        .ok()?
+        .with_timezone(&Local);
+    let today = Local::now().date_naive();
+    let day = if parsed.date_naive() == today {
+        "today".to_string()
+    } else {
+        parsed.format("%a").to_string()
+    };
+    Some(format!("Resets {}, {}", day, parsed.format("%-I:%M %p")))
+}
+
+fn codex_explanation(key: &str) -> &'static str {
+    match key {
+        "5h" => "Usage in the current 5-hour rolling window.",
+        "7d" => "Usage across the trailing 7-day window.",
+        _ => "Rolling usage window.",
+    }
+}
+
+// Flat block bar rendered as text spans (always paired with % text elsewhere).
+fn text_bar(ratio: f64, width: usize, fill: Color) -> Vec<Span<'static>> {
+    let width = width.max(1);
+    let filled = (ratio.clamp(0.0, 1.0) * width as f64).round() as usize;
+    let mut spans = Vec::new();
+    if filled > 0 {
+        spans.push(Span::styled(
+            "\u{2588}".repeat(filled),
+            Style::default().fg(fill),
+        ));
+    }
+    if filled < width {
+        spans.push(Span::styled(
+            "\u{2591}".repeat(width - filled),
+            Style::default().fg(c_track()),
+        ));
+    }
+    spans
+}
+
+fn badge(text: &str) -> Span<'static> {
+    Span::styled(
+        format!(" {} ", text.to_uppercase()),
+        Style::default()
+            .fg(c_accent())
+            .bg(c_sel_bg())
+            .add_modifier(Modifier::BOLD),
+    )
+}
+
+#[derive(Clone)]
+struct NavEntry {
+    provider: String,
+    email: String,
+    health: Health,
+    snapshot: Option<usize>,
+    error: Option<usize>,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Focus {
+    Rail,
+    Main,
+    Status,
+}
+#[derive(Clone, Copy, PartialEq)]
+enum LayoutMode {
+    Wide,
+    Medium,
+    Narrow,
+}
+
+struct App {
+    report: Option<UsageReport>,
+    entries: Vec<NavEntry>,
+    selected: usize,
+    focus: Focus,
+    help: bool,
+    details: bool,
+    status: String,
+    last_refreshed: String,
+    refreshing: bool,
+    flash: bool,
+    scroll: u16,
+}
+
+impl App {
+    fn new(report: Option<UsageReport>, status: String) -> Self {
+        let mut app = App {
+            report: None,
+            entries: vec![],
+            selected: 0,
+            focus: Focus::Rail,
+            help: false,
+            details: false,
+            status,
+            last_refreshed: now_clock(),
+            refreshing: false,
+            flash: false,
+            scroll: 0,
+        };
+        app.set_report(report);
+        app
+    }
+
+    fn set_report(&mut self, report: Option<UsageReport>) {
+        self.entries.clear();
+        if let Some(report) = &report {
+            for (index, snapshot) in report.accounts.iter().enumerate() {
+                self.entries.push(NavEntry {
+                    provider: snapshot.provider.clone(),
+                    email: snapshot.account_label.clone(),
+                    health: snapshot_health(snapshot),
+                    snapshot: Some(index),
+                    error: None,
+                });
+            }
+            for (index, error) in report.errors.iter().enumerate() {
+                self.entries.push(NavEntry {
+                    provider: error.provider.clone(),
+                    email: if error.account_label.is_empty() {
+                        error.account_id.clone()
+                    } else {
+                        error.account_label.clone()
+                    },
+                    health: Health::Error,
+                    snapshot: None,
+                    error: Some(index),
+                });
+            }
+        }
+        self.report = report;
+        if self.selected >= self.entries.len() {
+            self.selected = self.entries.len().saturating_sub(1);
+        }
+        self.scroll = 0;
+    }
+
+    fn selected_entry(&self) -> Option<&NavEntry> {
+        self.entries.get(self.selected)
+    }
+
+    fn move_selection(&mut self, delta: i32) {
+        if self.entries.is_empty() {
+            return;
+        }
+        let last = self.entries.len() as i32 - 1;
+        let next = (self.selected as i32 + delta).clamp(0, last);
+        self.selected = next as usize;
+        self.details = false;
+        self.scroll = 0;
+    }
+
+    fn panels(&self, mode: LayoutMode, short: bool) -> Vec<Focus> {
+        if short {
+            return vec![Focus::Main];
+        }
+        match mode {
+            LayoutMode::Wide => vec![Focus::Rail, Focus::Main, Focus::Status],
+            LayoutMode::Medium => vec![Focus::Rail, Focus::Main],
+            LayoutMode::Narrow => vec![Focus::Main],
+        }
+    }
+
+    fn cycle_focus(&mut self, delta: i32, mode: LayoutMode, short: bool) {
+        let panels = self.panels(mode, short);
+        let current = panels
+            .iter()
+            .position(|panel| *panel == self.focus)
+            .unwrap_or(0);
+        let count = panels.len() as i32;
+        let next = ((current as i32 + delta) % count + count) % count;
+        self.focus = panels[next as usize];
+    }
+}
+
+fn now_clock() -> String {
+    Local::now().format("%H:%M:%S").to_string()
+}
+
+fn layout_mode(width: u16) -> LayoutMode {
+    if width >= 110 {
+        LayoutMode::Wide
+    } else if width >= 88 {
+        LayoutMode::Medium
+    } else {
+        LayoutMode::Narrow
+    }
+}
+
+fn provider_order(entries: &[NavEntry]) -> Vec<String> {
+    let mut order: Vec<String> = vec![];
+    for entry in entries {
+        if !order.iter().any(|value| value == &entry.provider) {
+            order.push(entry.provider.clone());
+        }
+    }
+    order
+}
+
+fn draw_header(frame: &mut Frame, area: Rect, app: &App) {
+    let subtitle = "Local quota dashboard";
+    let left = Line::from(vec![
+        Span::styled(
+            "\u{25aa} QOTA",
+            Style::default().fg(c_accent()).add_modifier(Modifier::BOLD),
+        ),
+        Span::raw("  "),
+        Span::styled(subtitle, Style::default().fg(c_faint())),
+    ]);
+    let mut right = vec![];
+    if app.flash {
+        right.push(Span::styled(
+            "\u{2713} signed in \u{b7} quota verified  ",
+            Style::default().fg(c_ok()),
+        ));
+    }
+    right.push(Span::styled(
+        format!("\u{21bb} {}", app.last_refreshed),
+        Style::default().fg(c_meta()),
+    ));
+    let (refresh_text, refresh_color) = if app.refreshing {
+        ("refreshing\u{2026}", c_info())
+    } else {
+        ("live", c_ok())
+    };
+    right.push(Span::styled(
+        format!(" \u{b7} {refresh_text}"),
+        Style::default().fg(refresh_color),
+    ));
+    right.push(Span::styled(
+        format!(" \u{b7} {} accounts", app.entries.len()),
+        Style::default().fg(c_faint()),
+    ));
+    let columns = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([Constraint::Percentage(50), Constraint::Percentage(50)])
+        .split(area);
+    frame.render_widget(Paragraph::new(left), columns[0]);
+    frame.render_widget(
+        Paragraph::new(Line::from(right)).alignment(Alignment::Right),
+        columns[1],
+    );
+}
+
+fn draw_tabs(frame: &mut Frame, area: Rect, app: &App) {
+    let order = provider_order(&app.entries);
+    let current = app.selected_entry().map(|entry| entry.provider.clone());
+    let mut spans = vec![];
+    for provider in &order {
+        let active = current.as_deref() == Some(provider.as_str());
+        let style = if active {
+            Style::default()
+                .fg(c_bright())
+                .add_modifier(Modifier::BOLD | Modifier::UNDERLINED)
+        } else {
+            Style::default().fg(c_meta())
+        };
+        spans.push(Span::styled(format!(" {} ", title(provider)), style));
+        spans.push(Span::raw(" "));
+    }
+    frame.render_widget(Paragraph::new(Line::from(spans)), area);
+}
+
+fn draw_rail(frame: &mut Frame, area: Rect, app: &App, focused: bool) {
+    let block = Block::default()
+        .borders(Borders::RIGHT)
+        .border_style(Style::default().fg(if focused { c_focus() } else { c_hair() }));
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+
+    let mut lines = vec![Line::from(Span::styled(
+        "ACCOUNTS",
+        Style::default().fg(c_meta()).add_modifier(Modifier::BOLD),
+    ))];
+    if app.entries.is_empty() {
+        lines.push(Line::from(Span::styled(
+            "No accounts yet",
+            Style::default().fg(c_meta()).add_modifier(Modifier::ITALIC),
+        )));
+    }
+    let order = provider_order(&app.entries);
+    let name_width = inner.width.saturating_sub(5) as usize;
+    for provider in &order {
+        lines.push(Line::from(Span::styled(
+            title(provider),
+            Style::default().fg(c_dim()).add_modifier(Modifier::BOLD),
+        )));
+        for (index, entry) in app.entries.iter().enumerate() {
+            if &entry.provider != provider {
+                continue;
+            }
+            let selected = index == app.selected;
+            let bar = if selected { "\u{258c}" } else { " " };
+            let caret = if selected { "\u{203a}" } else { " " };
+            let email = truncate(&entry.email, name_width.max(4));
+            let name_style = if selected {
+                Style::default()
+                    .fg(c_bright())
+                    .bg(c_sel_bg())
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(c_dim())
+            };
+            let row_bg = if selected {
+                Style::default().bg(c_sel_bg())
+            } else {
+                Style::default()
+            };
+            lines.push(Line::from(vec![
+                Span::styled(bar, Style::default().fg(c_accent())),
+                Span::styled(format!("{caret} "), name_style),
+                Span::styled(
+                    format!("{email:<width$}", width = name_width.max(4)),
+                    name_style,
+                ),
+                Span::styled(" ", row_bg),
+                Span::styled(
+                    health_sym(entry.health),
+                    Style::default().fg(health_color(entry.health)),
+                ),
+            ]));
+        }
+    }
+    let legend = Line::from(vec![
+        Span::styled("\u{25cf}", Style::default().fg(c_ok())),
+        Span::styled(" live ", Style::default().fg(c_meta())),
+        Span::styled("\u{25d0}", Style::default().fg(c_warn())),
+        Span::styled(" part ", Style::default().fg(c_meta())),
+        Span::styled("\u{25b2}", Style::default().fg(c_err())),
+        Span::styled(" err", Style::default().fg(c_meta())),
+    ]);
+    let add = Line::from(Span::styled(
+        "+ Add account",
+        Style::default().fg(c_accent()),
+    ));
+    // Pin legend + add-account near the bottom.
+    let body_height = inner.height as usize;
+    while lines.len() + 3 < body_height {
+        lines.push(Line::from(""));
+    }
+    lines.push(legend);
+    lines.push(add);
+    frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
+}
+
+fn account_header_line(entry: &NavEntry) -> Line<'static> {
+    let mut spans = vec![
+        badge(&entry.provider),
+        Span::raw(" "),
+        Span::styled(
+            entry.email.clone(),
+            Style::default().fg(c_bright()).add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(
+            format!("  \u{b7} {}", status_text(entry.health)),
+            Style::default().fg(health_color(entry.health)),
+        ),
+    ];
+    let _ = &mut spans;
+    Line::from(spans)
+}
+
+fn empty_main_lines() -> Vec<Line<'static>> {
+    vec![
+        Line::from(""),
+        Line::from(Span::styled(
+            "No accounts configured",
+            Style::default().fg(c_bright()).add_modifier(Modifier::BOLD),
+        )),
+        Line::from(Span::styled(
+            "Qota reads AI quota from provider backends running locally on your machine. Nothing is fetched until you add a provider and sign in.",
+            Style::default().fg(c_text()),
+        )),
+        Line::from(""),
+        Line::from(vec![
+            Span::styled(" s ", Style::default().fg(c_accent()).bg(c_sel_bg())),
+            Span::styled(
+                " Add your first provider    ",
+                Style::default().fg(c_accent()),
+            ),
+            Span::styled(
+                "? ",
+                Style::default().fg(c_dim()).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled("How Qota works", Style::default().fg(c_meta())),
+        ]),
+    ]
+}
+
+fn error_main_lines(entry: &NavEntry, error: &ReportError, details: bool) -> Vec<Line<'static>> {
+    let mut lines = vec![
+        account_header_line(entry),
+        Line::from(""),
+        Line::from(Span::styled(
+            format!(
+                "\u{25b2} {} \u{b7} {} \u{2014} {}",
+                title(&error.provider),
+                entry.email,
+                error.message
+            ),
+            Style::default().fg(c_err()).add_modifier(Modifier::BOLD),
+        )),
+        Line::from(Span::styled(
+            "This account failed to refresh. Your other accounts are unaffected and still visible in the rail.",
+            Style::default().fg(c_meta()),
+        )),
+        Line::from(""),
+        Line::from(vec![
+            Span::styled(
+                "r",
+                Style::default().fg(c_info()).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(" Retry    ", Style::default().fg(c_info())),
+            Span::styled(
+                "s",
+                Style::default().fg(c_dim()).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(" Reconfigure    ", Style::default().fg(c_meta())),
+            Span::styled(
+                "d",
+                Style::default().fg(c_dim()).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                if details {
+                    " Hide details"
+                } else {
+                    " Show details"
+                },
+                Style::default().fg(c_meta()),
+            ),
+        ]),
+    ];
+    if details {
+        lines.push(Line::from(""));
+        lines.push(Line::from(Span::styled(
+            "Diagnostics (sanitized)",
+            Style::default().fg(c_meta()),
+        )));
+        lines.push(Line::from(Span::styled(
+            format!(
+                "provider {} \u{b7} account {}",
+                error.provider, error.account_id
+            ),
+            Style::default().fg(c_faint()),
+        )));
+        lines.push(Line::from(Span::styled(
+            "No tokens, URLs, headers, or stack traces are shown.",
+            Style::default().fg(c_faint()),
+        )));
+    }
+    lines
+}
+
+fn antigravity_main_lines(
+    entry: &NavEntry,
+    snapshot: &AccountSnapshot,
+    width: u16,
+) -> Vec<Line<'static>> {
+    let width = width.max(24) as usize;
+    let name_width = (width * 28 / 100).clamp(12, 20);
+    // Truthful state text is never truncated; optional columns are dropped instead.
+    let state_width = snapshot
+        .windows
+        .iter()
+        .map(|window| window_state_text(window).chars().count())
+        .max()
+        .unwrap_or(26)
+        .min(width.saturating_sub(name_width + 2));
+    let mut lines = vec![account_header_line(entry), Line::from("")];
+    let mut current_group: Option<String> = None;
+    let mut group_started = false;
+    for window in &snapshot.windows {
+        if window.group != current_group {
+            current_group = window.group.clone();
+            let label = current_group.clone().unwrap_or_else(|| "Quota".to_string());
+            if group_started {
+                lines.push(Line::from(""));
+            }
+            group_started = true;
+            lines.push(Line::from(Span::styled(
+                label,
+                Style::default()
+                    .fg(c_bright())
+                    .add_modifier(Modifier::BOLD | Modifier::UNDERLINED),
+            )));
+        }
+        let mut spans = vec![Span::styled(
+            format!(
+                "{:<width$} ",
+                truncate(&window.label, name_width),
+                width = name_width
+            ),
+            Style::default().fg(c_text()).add_modifier(Modifier::BOLD),
+        )];
+        let state = window_state_text(window);
+        let state_color = if window.percent_used.is_some() {
+            c_dim()
+        } else {
+            c_meta()
+        };
+        spans.push(Span::styled(
+            format!("{state:<state_width$} "),
+            Style::default().fg(state_color),
+        ));
+        // Optional columns are placed while they fit; anything left moves to a
+        // continuation line so reset times and efforts are never silently dropped.
+        let mut room = width.saturating_sub(name_width + state_width + 2);
+        // Bar only when measured (never derive a fill level from a remaining fraction).
+        if let Some(used) = window.percent_used
+            && room >= 13
+        {
+            spans.extend(text_bar(used / 100.0, 12, threshold_color(used)));
+            spans.push(Span::raw(" "));
+            room -= 13;
+        }
+        let mut overflow: Vec<Span<'static>> = vec![];
+        let mut push_meta = |text: String, spans: &mut Vec<Span<'static>>, room: &mut usize| {
+            let cost = text.chars().count();
+            let style = Style::default().fg(c_meta());
+            if overflow.is_empty() && *room >= cost {
+                *room -= cost;
+                spans.push(Span::styled(text, style));
+            } else {
+                overflow.push(Span::styled(text, style));
+            }
+        };
+        if let Some(reset) = reset_label(window.resets_at.as_deref()) {
+            push_meta(format!("\u{27f3} {reset} "), &mut spans, &mut room);
+        }
+        if let Some(efforts) = &window.efforts {
+            for effort in efforts {
+                push_meta(format!("[{}] ", title(effort)), &mut spans, &mut room);
+            }
+        }
+        lines.push(Line::from(spans));
+        if !overflow.is_empty() {
+            let mut continuation = vec![Span::raw(" ".repeat(name_width.min(4)))];
+            continuation.extend(overflow);
+            lines.push(Line::from(continuation));
+        }
+    }
+    if entry.health == Health::Partial {
+        lines.push(Line::from(Span::styled(
+            "\u{25d0} Reset times shown where the provider supplied them; no measured usage.",
+            Style::default().fg(c_warn()),
+        )));
+    }
+    lines
+}
+
+fn codex_compact_lines(entry: &NavEntry, snapshot: &AccountSnapshot) -> Vec<Line<'static>> {
+    let mut lines = vec![account_header_line(entry), Line::from("")];
+    for window in &snapshot.windows {
+        let mut spans = vec![Span::styled(
+            format!("{:<26}", truncate(&window.label, 26)),
+            Style::default().fg(c_dim()),
+        )];
+        if let Some(used) = window.percent_used {
+            spans.push(Span::styled(
+                format!("{:<9}", format!("{} used", fmt_pct(used))),
+                Style::default()
+                    .fg(threshold_color(used))
+                    .add_modifier(Modifier::BOLD),
+            ));
+            spans.push(Span::styled(
+                format!("{:<15}", format!("{} remaining", fmt_pct(100.0 - used))),
+                Style::default().fg(c_faint()),
+            ));
+            spans.extend(text_bar(used / 100.0, 18, threshold_color(used)));
+            spans.push(Span::raw(" "));
+        } else {
+            spans.push(Span::styled(
+                format!("{:<24}", window_state_text(window)),
+                Style::default().fg(c_meta()),
+            ));
+        }
+        if let Some(reset) = reset_label(window.resets_at.as_deref()) {
+            spans.push(Span::styled(
+                format!("\u{27f3} {reset}"),
+                Style::default().fg(c_faint()),
+            ));
+        }
+        lines.push(Line::from(spans));
+    }
+    lines
+}
+
+fn draw_codex_cards(frame: &mut Frame, area: Rect, entry: &NavEntry, snapshot: &AccountSnapshot) {
+    let rows = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(1),
+            Constraint::Length(1),
+            Constraint::Length(9),
+            Constraint::Min(0),
+        ])
+        .split(area);
+    frame.render_widget(Paragraph::new(account_header_line(entry)), rows[0]);
+
+    let count = snapshot.windows.len().max(1);
+    let constraints: Vec<Constraint> = (0..count)
+        .map(|_| Constraint::Ratio(1, count as u32))
+        .collect();
+    let columns = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints(constraints)
+        .split(rows[2]);
+
+    for (index, window) in snapshot.windows.iter().enumerate() {
+        let Some(column) = columns.get(index) else {
+            continue;
+        };
+        let card = Block::default()
+            .borders(Borders::ALL)
+            .border_style(Style::default().fg(c_hair()));
+        let inner = card.inner(*column);
+        frame.render_widget(card, *column);
+        let card_rows = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([
+                Constraint::Length(1),
+                Constraint::Length(1),
+                Constraint::Length(1),
+                Constraint::Length(1),
+                Constraint::Min(0),
+            ])
+            .split(inner);
+
+        let (value_color, band) = match window.percent_used {
+            Some(used) => (threshold_color(used), band_label(used)),
+            None => (c_meta(), "no data"),
+        };
+        let mut title_spans = vec![Span::styled(
+            truncate(&window.label, inner.width as usize),
+            Style::default().fg(c_dim()).add_modifier(Modifier::BOLD),
+        )];
+        // Band label is supplementary; drop it before truncating the window name.
+        if inner.width as usize >= window.label.chars().count() + band.len() + 2 {
+            title_spans.push(Span::raw("  "));
+            title_spans.push(Span::styled(
+                band.to_uppercase(),
+                Style::default().fg(value_color),
+            ));
+        }
+        frame.render_widget(Paragraph::new(Line::from(title_spans)), card_rows[0]);
+        let headline = match window.percent_used {
+            Some(used) => Line::from(vec![
+                Span::styled(
+                    format!("{} used", fmt_pct(used)),
+                    Style::default()
+                        .fg(value_color)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(
+                    format!("   {} remaining", fmt_pct(100.0 - used)),
+                    Style::default().fg(c_faint()),
+                ),
+            ]),
+            None => Line::from(Span::styled(
+                window_state_text(window),
+                Style::default().fg(c_meta()),
+            )),
+        };
+        frame.render_widget(Paragraph::new(headline), card_rows[1]);
+        // Bar only when measured; a remaining fraction never becomes a fill level.
+        if let Some(used) = window.percent_used {
+            frame.render_widget(
+                Paragraph::new(Line::from(text_bar(
+                    used / 100.0,
+                    card_rows[2].width as usize,
+                    value_color,
+                ))),
+                card_rows[2],
+            );
+        }
+        if let Some(reset) = reset_label(window.resets_at.as_deref()) {
+            frame.render_widget(
+                Paragraph::new(Line::from(Span::styled(
+                    format!("\u{27f3} {reset}"),
+                    Style::default().fg(c_meta()),
+                ))),
+                card_rows[3],
+            );
+        }
+        frame.render_widget(
+            Paragraph::new(Line::from(Span::styled(
+                codex_explanation(&window.key),
+                Style::default().fg(c_faint()),
+            )))
+            .wrap(Wrap { trim: false }),
+            card_rows[4],
+        );
+    }
+}
+
+fn draw_main_lines(frame: &mut Frame, area: Rect, lines: Vec<Line<'static>>, scroll: u16) {
+    let total = lines.len() as u16;
+    let visible = area.height;
+    let max_scroll = total.saturating_sub(visible);
+    let offset = scroll.min(max_scroll);
+    frame.render_widget(
+        Paragraph::new(lines)
+            .wrap(Wrap { trim: false })
+            .scroll((offset, 0)),
+        area,
+    );
+    if total > visible {
+        let mut state = ScrollbarState::new(total as usize).position(offset as usize);
+        frame.render_stateful_widget(
+            Scrollbar::new(ScrollbarOrientation::VerticalRight)
+                .thumb_style(Style::default().fg(c_track())),
+            area,
+            &mut state,
+        );
+    }
+}
+
+fn draw_main(frame: &mut Frame, area: Rect, app: &App, short: bool) {
+    let Some(entry) = app.selected_entry() else {
+        draw_main_lines(frame, area, empty_main_lines(), app.scroll);
+        return;
+    };
+    let report = app.report.as_ref();
+    if let Some(error_index) = entry.error
+        && let Some(error) = report.and_then(|report| report.errors.get(error_index))
+    {
+        draw_main_lines(
+            frame,
+            area,
+            error_main_lines(entry, error, app.details),
+            app.scroll,
+        );
+        return;
+    }
+    let snapshot = entry
+        .snapshot
+        .and_then(|index| report.and_then(|report| report.accounts.get(index)));
+    let Some(snapshot) = snapshot else {
+        draw_main_lines(frame, area, empty_main_lines(), app.scroll);
+        return;
+    };
+    let is_codex = entry.provider.eq_ignore_ascii_case("codex");
+    if is_codex && !short {
+        draw_codex_cards(frame, area, entry, snapshot);
+    } else if is_codex {
+        draw_main_lines(
+            frame,
+            area,
+            codex_compact_lines(entry, snapshot),
+            app.scroll,
+        );
+    } else {
+        draw_main_lines(
+            frame,
+            area,
+            antigravity_main_lines(entry, snapshot, area.width),
+            app.scroll,
+        );
+    }
+}
+
+fn draw_status(frame: &mut Frame, area: Rect, app: &App, focused: bool) {
+    let block = Block::default()
+        .borders(Borders::LEFT)
+        .border_style(Style::default().fg(if focused { c_focus() } else { c_hair() }));
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+
+    let mut lines = vec![Line::from(Span::styled(
+        "STATUS",
+        Style::default().fg(c_meta()).add_modifier(Modifier::BOLD),
+    ))];
+    if app.entries.is_empty() {
+        lines.push(Line::from(Span::styled(
+            "Nothing to monitor yet.",
+            Style::default().fg(c_meta()).add_modifier(Modifier::ITALIC),
+        )));
+        frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
+        return;
+    }
+    for provider in provider_order(&app.entries) {
+        let group: Vec<&NavEntry> = app
+            .entries
+            .iter()
+            .filter(|entry| entry.provider == provider)
+            .collect();
+        let live = group.iter().filter(|e| e.health == Health::Live).count();
+        let partial = group.iter().filter(|e| e.health == Health::Partial).count();
+        let errored = group.iter().filter(|e| e.health == Health::Error).count();
+        let mut parts = vec![format!("{live} live")];
+        if partial > 0 {
+            parts.push(format!("{partial} partial"));
+        }
+        if errored > 0 {
+            parts.push(format!("{errored} error"));
+        }
+        let color = if errored > 0 {
+            c_err()
+        } else if partial > 0 {
+            c_warn()
+        } else {
+            c_ok()
+        };
+        lines.push(Line::from(vec![
+            Span::styled(
+                format!("{:<12}", title(&provider)),
+                Style::default().fg(c_dim()),
+            ),
+            Span::styled(parts.join(" \u{b7} "), Style::default().fg(color)),
+        ]));
+    }
+    let attention: Vec<&NavEntry> = app
+        .entries
+        .iter()
+        .filter(|entry| entry.health != Health::Live)
+        .collect();
+    lines.push(Line::from(""));
+    lines.push(Line::from(Span::styled(
+        format!("ATTENTION \u{b7} {}", attention.len()),
+        Style::default().fg(c_meta()).add_modifier(Modifier::BOLD),
+    )));
+    if attention.is_empty() {
+        lines.push(Line::from(Span::styled(
+            "\u{25cf} All accounts healthy",
+            Style::default().fg(c_ok()),
+        )));
+    } else {
+        for entry in attention {
+            let color = health_color(entry.health);
+            lines.push(Line::from(vec![
+                Span::styled(
+                    format!("{} ", health_sym(entry.health)),
+                    Style::default().fg(color),
+                ),
+                Span::styled(
+                    format!(
+                        "{} \u{b7} {}",
+                        title(&entry.provider),
+                        truncate(&entry.email, 16)
+                    ),
+                    Style::default().fg(color),
+                ),
+            ]));
+            lines.push(Line::from(Span::styled(
+                if entry.health == Health::Error {
+                    "  quota unavailable"
+                } else {
+                    "  partial provider data"
+                },
+                Style::default().fg(c_meta()),
+            )));
+        }
+    }
+    let body_height = inner.height as usize;
+    while lines.len() + 2 < body_height {
+        lines.push(Line::from(""));
+    }
+    lines.push(Line::from(Span::styled(
+        format!("Last refreshed {}", app.last_refreshed),
+        Style::default().fg(c_faint()),
+    )));
+    lines.push(Line::from(Span::styled(
+        "Auto-refresh: press r",
+        Style::default().fg(c_faint()),
+    )));
+    frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
+}
+
+fn draw_footer(frame: &mut Frame, area: Rect, app: &App) {
+    let hints: &[(&str, &str)] = if app.help {
+        &[("Esc", "Close"), ("?", "Close")]
+    } else if area.width < 88 {
+        &[
+            ("r", "Refresh"),
+            ("a", "Accounts"),
+            ("s", "Setup"),
+            ("?", "Help"),
+            ("q", "Quit"),
+        ]
+    } else {
+        &[
+            ("r", "Refresh"),
+            ("a", "Accounts"),
+            ("s", "Setup"),
+            ("\u{2191}\u{2193}", "Select"),
+            ("Tab", "Panel"),
+            ("d", "Details"),
+            ("?", "Help"),
+            ("q", "Quit"),
+        ]
+    };
+    let mut spans = vec![];
+    for (key, label) in hints {
+        spans.push(Span::styled(
+            *key,
+            Style::default().fg(c_accent()).add_modifier(Modifier::BOLD),
+        ));
+        spans.push(Span::styled(
+            format!(" {label}   "),
+            Style::default().fg(c_meta()),
+        ));
+    }
+    frame.render_widget(Paragraph::new(Line::from(spans)), area);
+}
+
+fn draw_help(frame: &mut Frame, area: Rect) {
+    let modal = centered_rect(60, 60, area);
+    frame.render_widget(Clear, modal);
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(c_focus()))
+        .title(Span::styled(
+            " Keyboard ",
+            Style::default().fg(c_accent()).add_modifier(Modifier::BOLD),
+        ));
+    let inner = block.inner(modal);
+    frame.render_widget(block, modal);
+    let keys = [
+        ("\u{2191} / \u{2193}", "Select account / model"),
+        ("Tab", "Switch panel"),
+        ("Enter", "Open details / action"),
+        ("r", "Refresh"),
+        ("a", "Manage accounts"),
+        ("s", "Setup provider"),
+        ("?", "Help"),
+        ("q", "Quit"),
+    ];
+    let mut lines = vec![];
+    for (key, desc) in keys {
+        lines.push(Line::from(vec![
+            Span::styled(format!("{key:<10}"), Style::default().fg(c_accent())),
+            Span::styled(desc, Style::default().fg(c_dim())),
+        ]));
+    }
+    lines.push(Line::from(""));
+    lines.push(Line::from(Span::styled(
+        "Quota values come from provider/backend responses. Qota does",
+        Style::default().fg(c_meta()),
+    )));
+    lines.push(Line::from(Span::styled(
+        "not estimate usage when providers omit it.",
+        Style::default().fg(c_meta()),
+    )));
+    frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
+}
+
+fn draw_dashboard(frame: &mut Frame, app: &App) {
+    let area = frame.area();
+    let short = area.height <= 18;
+    let mode = layout_mode(area.width);
+    let narrow_tabs = mode == LayoutMode::Narrow && !short;
+
+    let mut vertical = vec![Constraint::Length(1)];
+    if narrow_tabs {
+        vertical.push(Constraint::Length(1));
+    }
+    vertical.push(Constraint::Min(0));
+    vertical.push(Constraint::Length(1));
+    let rows = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints(vertical)
+        .split(area);
+
+    draw_header(frame, rows[0], app);
+    let body_index = if narrow_tabs {
+        draw_tabs(frame, rows[1], app);
+        2
+    } else {
+        1
+    };
+    let footer_index = rows.len() - 1;
+    let body = rows[body_index];
+
+    let show_rail = !short && matches!(mode, LayoutMode::Wide | LayoutMode::Medium);
+    let show_status = !short && mode == LayoutMode::Wide;
+    let mut constraints = vec![];
+    if show_rail {
+        constraints.push(Constraint::Length(24));
+    }
+    constraints.push(Constraint::Min(0));
+    if show_status {
+        constraints.push(Constraint::Length(34));
+    }
+    let panels = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints(constraints)
+        .split(body);
+    let mut cursor = 0;
+    if show_rail {
+        draw_rail(frame, panels[cursor], app, app.focus == Focus::Rail);
+        cursor += 1;
+    }
+    let main_area = panels[cursor];
+    draw_main(frame, main_area, app, short);
+    cursor += 1;
+    if show_status {
+        draw_status(frame, panels[cursor], app, app.focus == Focus::Status);
+    }
+
+    draw_footer(frame, rows[footer_index], app);
+    if app.help {
+        draw_help(frame, area);
+    }
+}
+
+fn dashboard(config_path: PathBuf) -> Result<()> {
+    let report = read_cpa_config(&config_path)
+        .ok()
+        .and_then(|config| collect_usage(&config, None, 15_000).ok());
+    let status = if report.is_some() {
+        "Live quota loaded".to_string()
+    } else {
+        "Not configured or sidecar unavailable. Press s to connect providers.".to_string()
+    };
+    let mut app = App::new(report, status);
+
+    enable_raw_mode()?;
+    let mut stdout = io::stdout();
+    execute!(stdout, EnterAlternateScreen)?;
+    let backend = CrosstermBackend::new(stdout);
+    let mut terminal = Terminal::new(backend)?;
+    let result = run_dashboard(&mut terminal, &mut app, &config_path);
+    disable_raw_mode()?;
+    execute!(terminal.backend_mut(), LeaveAlternateScreen)?;
+    terminal.show_cursor()?;
+    result
+}
+
+fn run_dashboard(terminal: &mut AppTerminal, app: &mut App, config_path: &Path) -> Result<()> {
+    loop {
+        terminal.draw(|frame| draw_dashboard(frame, app))?;
+        let area = terminal.size()?;
+        let short = area.height <= 18;
+        let mode = layout_mode(area.width);
+        let Event::Key(key) = event::read()? else {
+            continue;
+        };
+        if key.kind != KeyEventKind::Press {
+            continue;
+        }
+        if app.help {
+            if matches!(
+                key.code,
+                KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('?')
+            ) {
+                app.help = false;
+            }
+            continue;
+        }
+        match key.code {
+            KeyCode::Char('q') => break,
+            KeyCode::Char('?') => app.help = true,
+            KeyCode::Char('r') => {
+                app.refreshing = true;
+                terminal.draw(|frame| draw_dashboard(frame, app))?;
+                match read_cpa_config(config_path)
+                    .and_then(|config| collect_usage(&config, None, 15_000))
+                {
+                    Ok(value) => {
+                        app.set_report(Some(value));
+                        app.status = "Live quota refreshed".to_string();
+                    }
+                    Err(error) => app.status = error.to_string(),
+                }
+                app.last_refreshed = now_clock();
+                app.refreshing = false;
+            }
+            KeyCode::Char('a') => app.focus = Focus::Rail,
+            KeyCode::Char('s') => match setup_tui(terminal, config_path, None) {
+                Ok(Some(message)) => {
+                    app.status = message;
+                    let report = read_cpa_config(config_path)
+                        .ok()
+                        .and_then(|config| collect_usage(&config, None, 15_000).ok());
+                    app.set_report(report);
+                    app.last_refreshed = now_clock();
+                    app.flash = true;
+                }
+                Ok(None) => app.status = "Setup cancelled".to_string(),
+                Err(error) => app.status = error.to_string(),
+            },
+            KeyCode::Char('d') => {
+                if app.selected_entry().map(|entry| entry.health) == Some(Health::Error) {
+                    app.details = !app.details;
+                }
+            }
+            KeyCode::Down => {
+                if short {
+                    app.scroll = app.scroll.saturating_add(1);
+                } else {
+                    app.move_selection(1);
+                }
+            }
+            KeyCode::Up => {
+                if short {
+                    app.scroll = app.scroll.saturating_sub(1);
+                } else {
+                    app.move_selection(-1);
+                }
+            }
+            KeyCode::PageDown => app.scroll = app.scroll.saturating_add(5),
+            KeyCode::PageUp => app.scroll = app.scroll.saturating_sub(5),
+            KeyCode::Tab => app.cycle_focus(1, mode, short),
+            KeyCode::BackTab => app.cycle_focus(-1, mode, short),
+            KeyCode::Enter => {
+                if app.selected_entry().map(|entry| entry.health) == Some(Health::Error) {
+                    app.details = !app.details;
+                }
+            }
+            KeyCode::Esc => {
+                app.flash = false;
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+fn truncate(value: &str, max: usize) -> String {
+    let count = value.chars().count();
+    if count <= max {
+        value.to_string()
+    } else if max == 0 {
+        String::new()
+    } else {
+        let kept: String = value.chars().take(max - 1).collect();
+        format!("{kept}\u{2026}")
+    }
+}
+
+fn parse_providers(value: &str) -> Result<Vec<String>> {
+    let providers: Vec<_> = value
+        .split(',')
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(ToString::to_string)
+        .collect();
+    if providers.is_empty()
+        || providers
+            .iter()
+            .any(|provider| !matches!(provider.as_str(), "codex" | "antigravity"))
+    {
+        bail!("--providers supports codex or antigravity");
+    }
+    Ok(providers)
+}
+fn run_background_poll(args: &Commands) -> Result<()> {
+    let Commands::Poll {
+        interval,
+        once,
+        json,
+        provider,
+        output,
+        config,
+        timeout,
+        ..
+    } = args
+    else {
+        unreachable!()
+    };
+    let executable = env::current_exe()?;
+    let mut command = ProcessCommand::new(executable);
+    command
+        .arg("poll")
+        .arg("--interval")
+        .arg(interval.to_string())
+        .arg("--output")
+        .arg(output_path(output.clone())?)
+        .arg("--timeout")
+        .arg(timeout.to_string());
+    if *once {
+        command.arg("--once");
+    }
+    if *json {
+        command.arg("--json");
+    }
+    if let Some(provider) = provider {
+        command.arg("--provider").arg(provider);
+    }
+    if let Some(config) = config {
+        command.arg("--config").arg(config);
+    }
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()?;
+    println!("Started poll process");
+    Ok(())
+}
+
+fn main() -> Result<()> {
+    let cli = Cli::parse();
+    match cli.command {
+        None if io::stdout().is_terminal() => dashboard(config_path(None)?),
+        None => {
+            let report = collect_usage(&read_cpa_config(&config_path(None)?)?, None, 15_000)?;
+            print!("{}", human_report(&report));
+            Ok(())
+        }
+        Some(Commands::Setup { providers, config }) => setup_interactive(
+            config_path(config)?,
+            providers.as_deref().map(parse_providers).transpose()?,
+        ),
+        Some(Commands::List {
+            json,
+            provider,
+            config,
+            timeout,
+        }) => {
+            let report = collect_usage(
+                &read_cpa_config(&config_path(config)?)?,
+                provider.as_deref(),
+                timeout,
+            )?;
+            if json {
+                println!("{}", serde_json::to_string(&report)?);
+            } else {
+                print!("{}", human_report(&report));
+            }
+            Ok(())
+        }
+        Some(
+            command @ Commands::Poll {
+                background: true, ..
+            },
+        ) => run_background_poll(&command),
+        Some(Commands::Poll {
+            interval,
+            once,
+            json,
+            provider,
+            output,
+            config,
+            timeout,
+            ..
+        }) => run_poll(
+            read_cpa_config(&config_path(config)?)?,
+            interval,
+            once,
+            json,
+            provider,
+            output_path(output)?,
+            timeout,
+        ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ratatui::backend::TestBackend;
+
+    #[test]
+    fn parses_codex_rolling_windows() {
+        let windows = parse_codex_usage(
+            &json!({"rate_limit":{"primary_window":{"limit_window_seconds":18000,"used_percent":25,"reset_at":1785282029},"secondary_window":{"limit_window_seconds":604800,"used_percent":47,"reset_at":1785282029}}}),
+        );
+        assert_eq!(
+            windows
+                .iter()
+                .map(|window| window.key.as_str())
+                .collect::<Vec<_>>(),
+            ["5h", "7d"]
+        );
+        assert_eq!(windows[0].remaining_percent, Some(75.0));
+    }
+
+    #[test]
+    fn selects_current_antigravity_models_and_efforts() {
+        let usage = json!({"models":{"gemini-3.6-flash":{"quotaInfo":{"remainingFraction":0.8}},"gemini-3.5-flash":{"quotaInfo":{"remainingFraction":0.7}},"gemini-3.1-pro":{"quotaInfo":{"remainingFraction":0.6}},"gemini-2.5-flash":{"quotaInfo":{"remainingFraction":0.5}},"claude-opus":{"quotaInfo":{"remainingFraction":0.4}}}});
+        let catalog = json!({"models":[
+          {"id":"gemini-3.6-flash","display_name":"Gemini 3.6 Flash","thinking":{"levels":["low","medium","high"]}},
+          {"id":"gemini-3.5-flash","display_name":"Gemini 3.5 Flash","thinking":{"levels":["low","medium","high"]}},
+          {"id":"gemini-3.1-pro","display_name":"Gemini 3.1 Pro","thinking":{"levels":["low","medium","high"]}},
+          {"id":"gemini-2.5-flash","display_name":"Gemini 2.5 Flash"},
+          {"id":"claude-opus","display_name":"Claude Opus 4.6"}
+        ]});
+        let windows = parse_antigravity_usage(&usage, &catalog);
+        let labels: Vec<_> = windows.iter().map(|window| window.label.as_str()).collect();
+        assert!(labels.contains(&"Gemini 3.6 Flash"));
+        assert!(labels.contains(&"Gemini 3.5 Flash"));
+        assert!(labels.contains(&"Gemini 3.1 Pro"));
+        assert!(!labels.contains(&"Gemini 2.5 Flash"));
+        assert_eq!(
+            windows
+                .iter()
+                .find(|window| window.label == "Gemini 3.6 Flash")
+                .unwrap()
+                .efforts
+                .as_ref()
+                .unwrap(),
+            &vec!["low", "medium", "high"]
+        );
+        let flash = windows
+            .iter()
+            .find(|window| window.label == "Gemini 3.6 Flash")
+            .unwrap();
+        assert_eq!(flash.percent_used, None);
+        assert_eq!(flash.remaining_percent, Some(80.0));
+        assert_eq!(
+            format_usage(None, Some(100.0)),
+            "provider reports 100% remaining"
+        );
+    }
+
+    #[test]
+    fn bad_credentials_network_and_malformed_accounts_are_isolated() {
+        for failure in [
+            "invalid authentication credentials",
+            "request timed out after 15000ms",
+            "CLIProxyAPI api-call returned invalid JSON (200)",
+        ] {
+            let good = Account {
+                id: "good".into(),
+                label: "good".into(),
+                provider: "codex".into(),
+                auth_index: "good".into(),
+                raw: json!({}),
+            };
+            let bad = Account {
+                id: "bad".into(),
+                label: "bad".into(),
+                provider: "antigravity".into(),
+                auth_index: "bad".into(),
+                raw: json!({}),
+            };
+            let good_snapshot = AccountSnapshot {
+                provider: "codex".into(),
+                account_id: "good".into(),
+                account_label: "good".into(),
+                fetched_at: now(),
+                windows: vec![],
+            };
+            let mut report = UsageReport {
+                version: 1,
+                generated_at: now(),
+                accounts: vec![],
+                errors: vec![],
+            };
+            record_account_result(&mut report, &good, Ok(good_snapshot));
+            record_account_result(
+                &mut report,
+                &bad,
+                Err(ProviderError::new("antigravity", failure).into()),
+            );
+            assert_eq!(report.accounts.len(), 1, "{failure}");
+            assert_eq!(report.errors.len(), 1, "{failure}");
+            assert_eq!(report.errors[0].account_id, "bad", "{failure}");
+            assert_eq!(report.errors[0].message, failure);
+        }
+    }
+
+    #[test]
+    fn dashboard_renders_report() {
+        let backend = TestBackend::new(100, 30);
+        let mut terminal = Terminal::new(backend).unwrap();
+        let report = UsageReport {
+            version: 1,
+            generated_at: now(),
+            accounts: vec![AccountSnapshot {
+                provider: "codex".into(),
+                account_id: "main".into(),
+                account_label: "primary".into(),
+                fetched_at: now(),
+                windows: vec![quota_window(
+                    "7d",
+                    "7 day",
+                    None,
+                    vec![],
+                    Some(53.0),
+                    None,
+                    Some(now()),
+                )],
+            }],
+            errors: vec![],
+        };
+        let app = App::new(Some(report), "Live quota loaded".into());
+        terminal.draw(|frame| draw_dashboard(frame, &app)).unwrap();
+        let output = terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect::<String>();
+        assert!(output.contains("QOTA"));
+        assert!(output.contains("Codex"));
+        assert!(output.contains("Refresh"));
+        assert!(output.contains("Setup"));
+        assert!(!output.contains("Open OpenAI Platform"));
+    }
+
+    #[test]
+    fn remaining_fraction_never_renders_used_or_gauge() {
+        let backend = TestBackend::new(120, 30);
+        let mut terminal = Terminal::new(backend).unwrap();
+        let report = UsageReport {
+            version: 1,
+            generated_at: now(),
+            accounts: vec![AccountSnapshot {
+                provider: "antigravity".into(),
+                account_id: "ag".into(),
+                account_label: "ops@northwind.dev".into(),
+                fetched_at: now(),
+                windows: vec![QuotaWindow {
+                    key: "gemini-3.6-flash".into(),
+                    label: "Gemini 3.6 Flash".into(),
+                    group: Some("Gemini".into()),
+                    efforts: Some(vec!["low".into(), "high".into()]),
+                    percent_used: None,
+                    remaining_percent: Some(80.0),
+                    resets_at: Some(now()),
+                }],
+            }],
+            errors: vec![],
+        };
+        let app = App::new(Some(report), "loaded".into());
+        terminal.draw(|frame| draw_dashboard(frame, &app)).unwrap();
+        let output = terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect::<String>();
+        assert!(output.contains("Provider reports 80% remaining"));
+        assert!(!output.contains("used"));
+        assert!(!output.contains('\u{2588}'));
+    }
+
+    #[test]
+    fn oauth_output_hides_sensitive_values_and_typed_input_renders() {
+        assert_eq!(
+            safe_oauth_line("access_token=private"),
+            "Sensitive provider output hidden"
+        );
+        assert_eq!(safe_oauth_line("Browser opened"), "Browser opened");
+        let backend = TestBackend::new(100, 30);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal
+            .draw(|frame| draw_oauth_tui(frame, "codex", &["Browser opened".into()], "1234"))
+            .unwrap();
+        let output = terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect::<String>();
+        assert!(output.contains("Typed input"));
+        assert!(output.contains("Approve provider account"));
+        assert!(output.contains("••••"));
+        assert!(!output.contains("1234"));
+    }
+}

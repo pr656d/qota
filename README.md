@@ -1,84 +1,157 @@
 # qota
 
-CLI quota reporter for CLIProxyAPI accounts. qota does not read provider tokens, invoke provider CLIs, or persist raw provider responses. CLIProxyAPI owns OAuth credentials; qota asks its local Management API for live quota data.
+Local quota dashboard for AI coding subscriptions.
+
+Qota connects to Codex and Antigravity through a local [CLIProxyAPI](https://github.com/router-for-me/CLIProxyAPI) sidecar, then shows live quota windows in a terminal dashboard or a stable JSON interface. It works from account OAuth, not from installed provider CLIs.
+
+## What users need
+
+To run a published Qota binary:
+
+- a supported Qota release binary for their operating system and CPU;
+- an interactive terminal for dashboard and setup;
+- internet access plus a browser for provider OAuth and first-run CLIProxyAPI download;
+- a Codex and/or Antigravity account.
+
+Users do **not** need Node.js, a provider CLI, an API key, Rust, or Cargo. Qota downloads and verifies its local CLIProxyAPI sidecar during setup.
 
 ## Install
+
+### Recommended public install
+
+The intended public path is a signed, prebuilt native binary from GitHub Releases, then:
+
+```sh
+qota setup
+qota
+```
+
+Release binaries, Homebrew distribution, and package-manager metadata are not published yet. Until then, use the source-build path below. Rust projects such as [bat](https://github.com/sharkdp/bat#installation) follow this same shape: prebuilt/package-manager binaries for users, Cargo source installation as a fallback.
+
+### Source build, available now
+
+Source builds require stable Rust and Cargo. Check first:
+
+```sh
+cargo --version
+```
+
+If `cargo` is missing on macOS or Linux, install Rust with [rustup](https://rust-lang.org/tools/install/), then load Cargo into this shell:
+
+```sh
+curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
+source "$HOME/.cargo/env"
+```
 
 From this checkout:
 
 ```sh
-npm install --global .
+cargo build --release
+./target/release/qota setup
 ```
 
-Or run source directly with `node bin/qota.js <command>`. Requires Node.js 20+. `qota setup` provisions [CLIProxyAPI](https://github.com/router-for-me/CLIProxyAPI), local management authentication, and provider OAuth.
+`setup` opens a full-screen provider picker. Select Codex, Antigravity, or both, then press Enter. Only then does Qota start provider OAuth in the browser.
 
-## Quick start
-
-From project root:
+After OAuth succeeds:
 
 ```sh
-node bin/qota.js setup
-node bin/qota.js list
-node bin/qota.js list --json
+./target/release/qota
 ```
 
-After global install, replace `node bin/qota.js` with `qota`.
+This opens the full-screen dashboard. Press `q` to quit.
 
-## Setup
+If this machine already has Qota configured, skip setup and test live data directly:
 
 ```sh
-node bin/qota.js setup
+./target/release/qota list
+./target/release/qota list --json
+./target/release/qota poll --once --json
 ```
 
-Single interactive command:
+The final command also writes `~/.podium/usage.json`.
 
-- downloads current CLIProxyAPI release, verifies official SHA-256 checksum, stores executable under `~/.qota/cpa/`;
-- creates local management secret in `~/.qota/config.json` with directory/file mode `0700`/`0600`;
-- writes CPA loopback-only config plus private OAuth auth directory under `~/.qota/`;
-- opens OAuth login for Codex, Antigravity;
-- starts loopback-only CLIProxyAPI sidecar.
-
-Select one provider explicitly:
+To install this source build into Cargo's bin directory:
 
 ```sh
-node bin/qota.js setup --providers codex
-node bin/qota.js setup --providers antigravity
+cargo install --path . --locked
+qota setup
+qota
 ```
 
-OAuth browser consent remains required. qota never prints token or management secret. `QOTA_CPA_BIN` optionally selects existing CLIProxyAPI executable.
+Cargo installs the binary to its configured bin directory, commonly `~/.cargo/bin`. Add that directory to `PATH` if `qota` is not found.
+
+## Distribution plan
+
+Before public release, Qota should publish checksum-verified archives for macOS Apple Silicon, macOS Intel, Linux x86_64, Linux ARM64, and Windows x86_64. GitHub Release assets become the canonical install source. Homebrew and `cargo install qota --locked` follow after the release workflow and registry package exist.
+
+## Dashboard
+
+Running `qota` with no command opens a Ratatui dashboard.
+
+```text
+r  Refresh live quotas
+s  Set up, add, or re-authenticate accounts
+q  Quit
+```
+
+The dashboard shows provider/account cards, local reset times, quota windows, Antigravity model groups and effort levels, plus per-account failures without hiding healthy accounts.
+
+OAuth pages are owned by each provider, so their appearance differs. Qota controls provider selection and confirmation before opening a browser; it does not imitate provider login pages. During OAuth, Qota remains in the TUI, shows safe provider status, and accepts masked typed replies for any CLIProxyAPI prompt.
 
 ## Commands
 
+Interactive:
+
 ```sh
-node bin/qota.js list
-node bin/qota.js list --json
-node bin/qota.js list --provider antigravity
-node bin/qota.js poll --interval 60
-node bin/qota.js poll --once --json
-node bin/qota.js poll --interval 60 --background
+qota
+qota setup
 ```
 
-`list --json` returns one versioned document. `poll` atomically writes same document to `~/.podium/usage.json`.
+Automation:
 
-## Provider behavior
+```sh
+qota list
+qota list --json
+qota list --provider codex
+qota list --provider antigravity
+qota poll --interval 60
+qota poll --once --json
+qota poll --interval 60 --background
+```
 
-qota discovers accounts through CLIProxyAPI `GET /v0/management/auth-files`. Accounts fail independently: invalid credentials, network failures, or malformed upstream responses enter `errors`; healthy accounts remain in `accounts`.
+`list --json` writes one versioned report to stdout. `poll` atomically writes the same report to `~/.podium/usage.json`.
+
+For scripts, choose OAuth providers explicitly instead of opening the picker:
+
+```sh
+qota setup --providers codex
+qota setup --providers antigravity
+qota setup --providers codex,antigravity
+```
+
+Set `QOTA_CPA_BIN` to an existing CLIProxyAPI executable to skip its download.
+
+## Providers
 
 ### Codex
 
-For each Codex OAuth account, qota calls CLIProxyAPI `POST /v0/management/api-call`; CPA injects that account token into ChatGPT WHAM usage request. Output contains every rolling window returned by WHAM, including 5-hour and 7-day windows when available.
+Qota requests ChatGPT WHAM usage through the selected local OAuth account. It renders every rolling window returned by the provider, including 5-hour and 7-day windows when supplied.
 
 ### Antigravity
 
-For each Antigravity OAuth account, qota asks CPA to call Google Code Assist `loadCodeAssist`, then `fetchAvailableModels`. It combines returned quotas with CPA's current Antigravity model catalog. No stale model-ID list is hardcoded.
+Qota requests Google Code Assist quota and current model metadata through the selected local OAuth account. It renders the newest two Gemini Flash models, newest Gemini Pro model, low/medium/high effort levels when supplied, and the separate Claude/GPT quota pool.
 
-Output lists returned models with low, medium, or high effort where provider data supplies it. Gemini models render under `Gemini`; Claude and GPT models render under `Claude/GPT`. Both separate provider-side quota pools.
+Some provider model pools expose a reset time without a remaining-usage figure. Qota labels those rows `not reported`; routing an Antigravity CLI through the local proxy cannot add quota fields the provider does not return.
 
-### Claude
+Qota displays the quota value reported for its CLIProxyAPI OAuth account and project. If Antigravity reports `100% remaining` after known use, confirm Qota is authenticated to the same active project as the Antigravity client. The provider endpoint may also return a coarse or stale remaining fraction; Qota does not invent consumption from it.
 
-CLIProxyAPI can store Claude OAuth accounts, but no documented Claude subscription-quota endpoint exists through Management API. qota marks Claude account errors instead of inventing quota figures. Codex and Antigravity continue reporting.
+## Privacy and local data
 
-## JSON schema
+Qota stores its local sidecar configuration and OAuth files under `~/.qota/` with private permissions. It does not print provider tokens, management keys, credential files, or raw provider responses.
+
+During setup Qota downloads CLIProxyAPI, shows transfer progress, verifies the published SHA-256 checksum, then extracts it. Rerunning setup preserves the local management key and supports add/re-auth flows.
+
+## JSON report
 
 ```json
 {
@@ -87,7 +160,7 @@ CLIProxyAPI can store Claude OAuth accounts, but no documented Claude subscripti
   "accounts": [
     {
       "provider": "antigravity",
-      "accountId": "a1b2c3",
+      "accountId": "account-1",
       "accountLabel": "personal@example.com",
       "fetchedAt": "2026-07-23T12:00:00.000Z",
       "windows": [
@@ -107,20 +180,14 @@ CLIProxyAPI can store Claude OAuth accounts, but no documented Claude subscripti
 }
 ```
 
-No management key, OAuth token, credential file, or raw provider response emitted.
+Accounts fail independently. Invalid credentials, network failures, and malformed provider responses enter `errors`; healthy accounts remain in `accounts`.
 
 ## Development
 
 ```sh
-npm test
-npm run check
+cargo fmt --check
+cargo test
+cargo clippy -- -D warnings
+cargo build --release
 graphify update .
 ```
-
-## Release
-
-```sh
-npm publish --access public
-```
-
-Publish reviewed source only. Never publish `~/.qota/config.json` or `~/.podium/usage.json`.
