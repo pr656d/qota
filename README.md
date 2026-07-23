@@ -1,19 +1,33 @@
 # qota
 
-CLI quota reporter for CLIProxyAPI accounts. qota does not read provider tokens, invoke provider CLIs, or persist raw provider responses. CLIProxyAPI owns OAuth credentials; qota asks local Management API for live quota data.
+CLI quota reporter for CLIProxyAPI accounts. qota does not read provider tokens, invoke provider CLIs, or persist raw provider responses. CLIProxyAPI owns OAuth credentials; qota asks its local Management API for live quota data.
 
 ## Install
 
+From this checkout:
+
 ```sh
-npm install --global qota
+npm install --global .
 ```
 
-Requires Node.js 20+ plus running [CLIProxyAPI](https://github.com/router-for-me/CLIProxyAPI) with management key.
+Or run source directly with `node bin/qota.js <command>`. Requires Node.js 20+. `qota setup` provisions [CLIProxyAPI](https://github.com/router-for-me/CLIProxyAPI), local management authentication, and provider OAuth.
+
+## Quick start
+
+From project root:
+
+```sh
+node bin/qota.js setup
+node bin/qota.js list
+node bin/qota.js list --json
+```
+
+After global install, replace `node bin/qota.js` with `qota`.
 
 ## Setup
 
 ```sh
-qota setup
+node bin/qota.js setup
 ```
 
 Single interactive command:
@@ -24,11 +38,11 @@ Single interactive command:
 - opens OAuth login for Codex, Antigravity;
 - starts loopback-only CLIProxyAPI sidecar.
 
-Select providers explicitly:
+Select one provider explicitly:
 
 ```sh
-qota setup --providers codex
-qota setup --providers antigravity
+node bin/qota.js setup --providers codex
+node bin/qota.js setup --providers antigravity
 ```
 
 OAuth browser consent remains required. qota never prints token or management secret. `QOTA_CPA_BIN` optionally selects existing CLIProxyAPI executable.
@@ -36,12 +50,12 @@ OAuth browser consent remains required. qota never prints token or management se
 ## Commands
 
 ```sh
-qota list
-qota list --json
-qota list --provider antigravity
-qota poll --interval 60
-qota poll --once --json
-qota poll --interval 60 --background
+node bin/qota.js list
+node bin/qota.js list --json
+node bin/qota.js list --provider antigravity
+node bin/qota.js poll --interval 60
+node bin/qota.js poll --once --json
+node bin/qota.js poll --interval 60 --background
 ```
 
 `list --json` returns one versioned document. `poll` atomically writes same document to `~/.podium/usage.json`.
@@ -52,11 +66,11 @@ qota discovers accounts through CLIProxyAPI `GET /v0/management/auth-files`. Acc
 
 ### Codex
 
-For each Codex OAuth account, qota calls CLIProxyAPI `POST /v0/management/api-call`; CPA injects that account token into ChatGPT WHAM usage request. Output contains real 5-hour plus 7-day windows.
+For each Codex OAuth account, qota calls CLIProxyAPI `POST /v0/management/api-call`; CPA injects that account token into ChatGPT WHAM usage request. Output contains every rolling window returned by WHAM, including 5-hour and 7-day windows when available.
 
 ### Antigravity
 
-For each Antigravity OAuth account, qota asks CPA to call Google Code Assist `loadCodeAssist`, then `fetchAvailableModels`. Latter parses dynamically. No model IDs or quota groups hardcoded.
+For each Antigravity OAuth account, qota asks CPA to call Google Code Assist `loadCodeAssist`, then `fetchAvailableModels`. It combines returned quotas with CPA's current Antigravity model catalog. No stale model-ID list is hardcoded.
 
 Output lists returned models with low, medium, or high effort where provider data supplies it. Gemini models render under `Gemini`; Claude and GPT models render under `Claude/GPT`. Both separate provider-side quota pools.
 
@@ -78,10 +92,10 @@ CLIProxyAPI can store Claude OAuth accounts, but no documented Claude subscripti
       "fetchedAt": "2026-07-23T12:00:00.000Z",
       "windows": [
         {
-          "key": "gemini-3.6-flash-high",
-          "label": "Gemini 3.6 Flash (High)",
+          "key": "Gemini:Gemini 3.6 Flash",
+          "label": "Gemini 3.6 Flash",
           "group": "Gemini",
-          "effort": "high",
+          "efforts": ["low", "medium", "high"],
           "percentUsed": 25,
           "remainingPercent": 75,
           "resetsAt": "2026-07-23T18:00:00.000Z"
