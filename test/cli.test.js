@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { loadAccounts } from '../src/config.js';
-import { collectUsage, runCli } from '../src/index.js';
+import { collectUsage, printHuman, runCli } from '../src/index.js';
 
 async function fixture() {
   const directory = await mkdtemp(join(tmpdir(), 'quota-pulse-'));
@@ -79,4 +79,20 @@ test('loadAccounts rejects retired opencode provider', async () => {
   const config = join(directory, 'accounts.json');
   await writeFile(config, JSON.stringify({ accounts: [{ id: 'legacy', provider: 'opencode' }] }));
   await assert.rejects(loadAccounts(config), /must be claude, codex, gemini, or antigravity/);
+});
+
+test('printHuman removes repeated provider and account names', () => {
+  const lines = [];
+  printHuman({
+    accounts: [{
+      provider: 'codex', accountId: 'codex', accountLabel: 'codex',
+      windows: [{ label: 'primary', percentUsed: 17, resetsAt: '2026-07-28T23:40:29.000Z' }],
+    }],
+    errors: [{ provider: 'gemini', accountId: 'gemini', message: 'gemini: invalid credentials' }],
+  }, { write: (line) => lines.push(line) });
+  assert.deepEqual(lines, [
+    'Codex\n',
+    '  Primary: 17% used; resets 2026-07-28 23:40:29 UTC\n',
+    'Gemini: invalid credentials\n',
+  ]);
 });

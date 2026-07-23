@@ -71,18 +71,42 @@ export async function collectUsage({ config, provider, timeoutMs, fetchImpl } = 
   return { version: FORMAT_VERSION, generatedAt: new Date().toISOString(), accounts: snapshots, errors };
 }
 
+function titleCase(value) {
+  return value.replace(/\b\w/g, (character) => character.toUpperCase());
+}
+
+function formatPercent(value) {
+  if (value === undefined) return 'unknown';
+  return `${Number.isInteger(value) ? value : value.toFixed(1)}%`;
+}
+
+function formatReset(value) {
+  if (!value) return 'unknown';
+  const date = new Date(value);
+  if (Number.isNaN(date.valueOf())) return value;
+  return date.toISOString().replace('T', ' ').replace(/\.\d{3}Z$/, ' UTC');
+}
+
 function printHuman(report, output = process.stdout) {
   if (report.accounts.length === 0) output.write('No quota data.\n');
   for (const account of report.accounts) {
-    output.write(`${account.provider} ${account.accountLabel}\n`);
+    const provider = titleCase(account.provider);
+    const label = account.accountLabel?.toLowerCase() === account.provider.toLowerCase()
+      ? ''
+      : ` (${account.accountLabel})`;
+    output.write(`${provider}${label}\n`);
     for (const quota of account.windows) {
-      const used = quota.percentUsed === undefined ? 'unknown' : `${quota.percentUsed.toFixed(1)}%`;
-      const reset = quota.resetsAt ?? 'unknown';
-      output.write(`  ${quota.label}: ${used} used, reset ${reset}\n`);
+      output.write(`  ${titleCase(quota.label)}: ${formatPercent(quota.percentUsed)} used; resets ${formatReset(quota.resetsAt)}\n`);
     }
     if (account.windows.length === 0) output.write('  No quota windows returned.\n');
   }
-  for (const error of report.errors) output.write(`${error.provider} ${error.accountId}: ${error.message}\n`);
+  for (const error of report.errors) {
+    const provider = titleCase(error.provider);
+    const account = error.accountId === error.provider ? '' : ` (${error.accountId})`;
+    const prefix = `${error.provider}: `;
+    const message = error.message.startsWith(prefix) ? error.message.slice(prefix.length) : error.message;
+    output.write(`${provider}${account}: ${message}\n`);
+  }
 }
 
 async function pollOnce(options, dependencies) {
