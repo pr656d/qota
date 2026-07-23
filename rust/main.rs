@@ -1,5 +1,4 @@
 use std::{
-    collections::{BTreeMap, HashSet},
     env,
     fs::{self, File, OpenOptions},
     io::{self, BufRead, BufReader, IsTerminal, Read, Write},
@@ -8,7 +7,7 @@ use std::{
     process::{Child, ChildStdin, Command as ProcessCommand, Stdio},
     sync::mpsc,
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -16,7 +15,10 @@ use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use chrono::{DateTime, Local, Utc};
 use clap::{Parser, Subcommand};
 use crossterm::{
-    event::{self, Event, KeyCode, KeyEventKind},
+    event::{
+        self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEventKind, MouseButton,
+        MouseEvent, MouseEventKind,
+    },
     execute,
     terminal::{EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode},
 };
@@ -39,13 +41,16 @@ use thiserror::Error;
 
 const MANAGEMENT_PATH: &str = "/v0/management";
 const CODEX_USAGE_URL: &str = "https://chatgpt.com/backend-api/wham/usage";
+const CLAUDE_USAGE_URL: &str = "https://api.anthropic.com/api/oauth/usage";
 const GOOGLE_LOAD_ASSIST_URL: &str =
-    "https://cloudcode-pa.googleapis.com/v1internal:loadCodeAssist";
-const ANTIGRAVITY_MODELS_URL: &str =
-    "https://cloudcode-pa.googleapis.com/v1internal:fetchAvailableModels";
+    "https://daily-cloudcode-pa.googleapis.com/v1internal:loadCodeAssist";
+const ANTIGRAVITY_QUOTA_SUMMARY_URL: &str =
+    "https://daily-cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary";
 const RELEASE_URL: &str = "https://api.github.com/repos/router-for-me/CLIProxyAPI/releases/latest";
 const DEFAULT_CPA_URL: &str = "http://127.0.0.1:8317";
 const FORMAT_VERSION: u8 = 1;
+const DASHBOARD_HEADER_HEIGHT: u16 = 2;
+const DASHBOARD_FOOTER_HEIGHT: u16 = 2;
 
 type AppTerminal = Terminal<CrosstermBackend<io::Stdout>>;
 
@@ -152,6 +157,8 @@ struct QuotaWindow {
     label: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     group: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    group_description: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     efforts: Option<Vec<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -367,6 +374,7 @@ fn normalize_accounts(payload: Value) -> Result<Vec<Account>> {
                 .to_lowercase();
             let provider = match provider.as_str() {
                 "gemini" | "gemini-cli" => "gemini-cli".to_string(),
+                "anthropic" | "claude-code" => "claude".to_string(),
                 _ => provider,
             };
             let auth_index =
@@ -477,6 +485,7 @@ fn quota_window(
         key: key.into(),
         label: label.into(),
         group,
+        group_description: None,
         efforts: (!efforts.is_empty()).then_some(efforts),
         percent_used,
         remaining_percent,
@@ -559,6 +568,31 @@ fn parse_codex_usage(payload: &Value) -> Vec<QuotaWindow> {
     .collect()
 }
 
+fn parse_claude_usage(payload: &Value) -> Vec<QuotaWindow> {
+    [
+        ("5h", "5 hour", "five_hour"),
+        ("7d", "7 day", "seven_day"),
+        ("7d-opus", "7 day Opus", "seven_day_opus"),
+        ("7d-sonnet", "7 day Sonnet", "seven_day_sonnet"),
+    ]
+    .into_iter()
+    .filter_map(|(key, label, field)| {
+        let source = payload.get(field)?;
+        source.is_object().then(|| {
+            quota_window(
+                key,
+                label,
+                None,
+                vec![],
+                None,
+                json_number(source.get("utilization")),
+                json_iso(source.get("resets_at").or_else(|| source.get("resetsAt"))),
+            )
+        })
+    })
+    .collect()
+}
+
 fn jwt_account_id(account: &Account) -> Option<String> {
     let token = string_at(&account.raw, &["/id_token", "/idToken"])?;
     let payload = token.split('.').nth(1)?;
@@ -593,188 +627,75 @@ fn fetch_codex_usage(
     Ok(windows)
 }
 
-fn quota_group(id: &str, label: &str) -> String {
-    let source = format!("{id} {label}").to_lowercase();
-    if source.contains("claude") || source.contains("gpt") {
-        "Claude/GPT".to_string()
-    } else {
-        "Gemini".to_string()
+fn fetch_claude_usage(
+    client: &Client,
+    cpa: &CpaConfig,
+    account: &Account,
+) -> Result<Vec<QuotaWindow>> {
+    let headers = json!({
+        "authorization": "Bearer $TOKEN$",
+        "anthropic-beta": "oauth-2025-04-20",
+        "content-type": "application/json"
+    });
+    let payload = api_call(client, cpa, account, "GET", CLAUDE_USAGE_URL, headers, None)?;
+    let windows = parse_claude_usage(&payload);
+    if windows.is_empty() {
+        bail!(ProviderError::new(
+            "claude",
+            "OAuth usage response contained no quota windows"
+        ));
     }
-}
-fn remove_effort(value: &str) -> String {
-    let trimmed = value.trim();
-    for suffix in [" (Low)", " (Medium)", " (High)", " (Thinking)"] {
-        if let Some(value) = trimmed.strip_suffix(suffix) {
-            return value.trim().to_string();
-        }
-    }
-    trimmed.to_string()
-}
-fn gemini_version(value: &str) -> Option<(u32, bool)> {
-    let parts: Vec<_> = value.split_whitespace().collect();
-    if parts.len() != 3 || !parts[0].eq_ignore_ascii_case("gemini") {
-        return None;
-    }
-    let mut version = parts[1].split('.');
-    let major: u32 = version.next()?.parse().ok()?;
-    let minor: u32 = version.next()?.parse().ok()?;
-    match parts[2].to_lowercase().as_str() {
-        "flash" => Some((major * 100 + minor, true)),
-        "pro" => Some((major * 100 + minor, false)),
-        _ => None,
-    }
-}
-fn effort(value: &Value, id: &str, display: &str) -> Option<String> {
-    string_at(value, &["/effort", "/reasoningEffort", "/reasoning_effort"])
-        .or_else(|| {
-            ["low", "medium", "high"]
-                .iter()
-                .find(|level| {
-                    display.to_lowercase().ends_with(&format!("({level})"))
-                        || id.to_lowercase().ends_with(&format!("-{level}"))
-                })
-                .map(|level| (*level).to_string())
-        })
-        .map(|value| value.to_lowercase())
-}
-fn quota_for_model<'a>(models: &'a serde_json::Map<String, Value>, id: &str) -> Option<&'a Value> {
-    models
-        .get(id)
-        .and_then(|value| value.get("quotaInfo").or_else(|| value.get("quota_info")))
-        .or_else(|| {
-            let stem = id.trim_end_matches(|character: char| {
-                character.is_ascii_alphabetic() || character == '-'
-            });
-            models
-                .iter()
-                .find(|(candidate, _)| {
-                    candidate.trim_end_matches(|character: char| {
-                        character.is_ascii_alphabetic() || character == '-'
-                    }) == stem
-                })
-                .and_then(|(_, value)| value.get("quotaInfo").or_else(|| value.get("quota_info")))
-        })
+    Ok(windows)
 }
 
-#[derive(Default)]
-struct ModelGroup {
-    group: String,
-    label: String,
-    ids: Vec<String>,
-    efforts: HashSet<String>,
-    quotas: Vec<Value>,
-    version: Option<(u32, bool)>,
-}
-
-fn parse_antigravity_usage(payload: &Value, catalog: &Value) -> Vec<QuotaWindow> {
-    let Some(models) = payload.get("models").and_then(Value::as_object) else {
-        return vec![];
-    };
-    let definitions = catalog
-        .get("models")
+fn parse_antigravity_usage(payload: &Value) -> Vec<QuotaWindow> {
+    payload
+        .get("groups")
         .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
-    let mut groups: BTreeMap<String, ModelGroup> = BTreeMap::new();
-    for definition in definitions {
-        let id = string_at(&definition, &["/id", "/name"]).unwrap_or_default();
-        let display = string_at(
-            &definition,
-            &["/display_name", "/displayName", "/description"],
-        )
-        .unwrap_or_else(|| id.clone());
-        if id.is_empty() || display.is_empty() {
-            continue;
-        }
-        let group = quota_group(&id, &display);
-        let label = remove_effort(&display);
-        let key = format!("{group}:{label}");
-        let entry = groups.entry(key).or_insert_with(|| ModelGroup {
-            group: group.clone(),
-            label: label.clone(),
-            version: gemini_version(&label),
-            ..Default::default()
-        });
-        entry.ids.push(id.clone());
-        if let Some(levels) = definition
-            .pointer("/thinking/levels")
-            .and_then(Value::as_array)
-        {
-            for level in levels.iter().filter_map(Value::as_str) {
-                if matches!(level.to_lowercase().as_str(), "low" | "medium" | "high") {
-                    entry.efforts.insert(level.to_lowercase());
-                }
-            }
-        }
-        if let Some(level) = effort(&definition, &id, &display) {
-            entry.efforts.insert(level);
-        }
-        if let Some(quota) = quota_for_model(models, &id) {
-            entry.quotas.push(quota.clone());
-        }
-    }
-    let mut flashes: Vec<_> = groups
-        .iter()
-        .filter(|(_, item)| item.group == "Gemini" && item.version.is_some_and(|(_, flash)| flash))
-        .map(|(key, item)| (key.clone(), item.version.unwrap().0))
-        .collect();
-    flashes.sort_by_key(|item| std::cmp::Reverse(item.1));
-    let mut pros: Vec<_> = groups
-        .iter()
-        .filter(|(_, item)| item.group == "Gemini" && item.version.is_some_and(|(_, flash)| !flash))
-        .map(|(key, item)| (key.clone(), item.version.unwrap().0))
-        .collect();
-    pros.sort_by_key(|item| std::cmp::Reverse(item.1));
-    let current: HashSet<_> = flashes
         .into_iter()
-        .take(2)
-        .chain(pros.into_iter().take(1))
-        .map(|(key, _)| key)
-        .collect();
-    groups
-        .into_iter()
-        .filter(|(key, item)| item.group == "Claude/GPT" || current.contains(key))
-        .map(|(key, item)| {
-            let remaining = item
-                .quotas
-                .iter()
-                .filter_map(|quota| {
-                    json_number(
-                        quota
-                            .get("remainingFraction")
-                            .or_else(|| quota.get("remaining_fraction"))
-                            .or_else(|| quota.get("remaining")),
-                    )
+        .flatten()
+        .flat_map(|group| {
+            let group_name = string_at(group, &["/displayName", "/display_name"])
+                .unwrap_or_else(|| "Antigravity Models".to_string());
+            let group_description = string_at(group, &["/description"]);
+            group
+                .get("buckets")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter(|bucket| {
+                    !bucket
+                        .get("disabled")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false)
                 })
-                .reduce(f64::min)
-                .map(|value| value * 100.0);
-            let reset = item.quotas.iter().find_map(|quota| {
-                json_iso(
-                    quota
-                        .get("resetTime")
-                        .or_else(|| quota.get("reset_time"))
-                        .or_else(|| quota.get("resetsAt")),
-                )
-            });
-            let efforts = ["low", "medium", "high"]
-                .iter()
-                .filter(|value| item.efforts.contains(**value))
-                .map(|value| (*value).to_string())
-                .collect();
-            let mut window = quota_window(
-                key,
-                item.label,
-                Some(item.group),
-                efforts,
-                remaining,
-                None,
-                reset,
-            );
-            // Antigravity sends a remaining fraction, not a measured used percent.
-            // Do not turn a provider-reported 100% remaining value into a false
-            // claim that the account has used 0%.
-            window.percent_used = None;
-            window
+                .map(move |bucket| {
+                    let key = string_at(bucket, &["/bucketId", "/bucket_id"])
+                        .unwrap_or_else(|| "quota".to_string());
+                    let label = string_at(bucket, &["/displayName", "/display_name"])
+                        .unwrap_or_else(|| key.clone());
+                    let mut window = quota_window(
+                        format!("{group_name}:{key}"),
+                        label,
+                        Some(group_name.clone()),
+                        vec![],
+                        json_number(
+                            bucket
+                                .get("remainingFraction")
+                                .or_else(|| bucket.get("remaining_fraction")),
+                        )
+                        .map(|value| value * 100.0),
+                        None,
+                        json_iso(
+                            bucket
+                                .get("resetTime")
+                                .or_else(|| bucket.get("reset_time"))
+                                .or_else(|| bucket.get("resetsAt")),
+                        ),
+                    );
+                    window.group_description = group_description.clone();
+                    window
+                })
         })
         .collect()
 }
@@ -817,22 +738,15 @@ fn fetch_antigravity_usage(
         cpa,
         account,
         "POST",
-        ANTIGRAVITY_MODELS_URL,
+        ANTIGRAVITY_QUOTA_SUMMARY_URL,
         headers,
         Some(json!({ "project": project }).to_string()),
     )?;
-    let catalog = management_request(client, cpa, "/model-definitions/antigravity", None)?;
-    if !catalog.get("models").is_some_and(Value::is_array) {
-        bail!(ProviderError::new(
-            "antigravity",
-            "CLIProxyAPI model catalog contained no models"
-        ));
-    }
-    let windows = parse_antigravity_usage(&payload, &catalog);
+    let windows = parse_antigravity_usage(&payload);
     if windows.is_empty() {
         bail!(ProviderError::new(
             "antigravity",
-            "fetchAvailableModels response contained no model quotas"
+            "quota summary response contained no active quota buckets"
         ));
     }
     Ok(windows)
@@ -841,6 +755,7 @@ fn fetch_antigravity_usage(
 fn fetch_account(client: &Client, cpa: &CpaConfig, account: &Account) -> Result<AccountSnapshot> {
     let windows = match account.provider.as_str() {
         "codex" => fetch_codex_usage(client, cpa, account),
+        "claude" => fetch_claude_usage(client, cpa, account),
         "antigravity" => fetch_antigravity_usage(client, cpa, account),
         _ => bail!(ProviderError::new(
             &account.provider,
@@ -884,9 +799,9 @@ fn collect_usage(
     timeout_ms: u64,
 ) -> Result<UsageReport> {
     if let Some(provider) = provider
-        && !matches!(provider, "codex" | "antigravity")
+        && !matches!(provider, "claude" | "codex" | "antigravity")
     {
-        bail!("--provider must be codex or antigravity");
+        bail!("--provider must be claude, codex, or antigravity");
     }
     let client = client(timeout_ms)?;
     let mut accounts =
@@ -1396,30 +1311,39 @@ fn start_cpa(binary: &Path, cpa_path: &Path) -> Result<u32> {
     Ok(child.id())
 }
 
-#[derive(Clone)]
+#[derive(Clone, Default)]
 struct SetupSelection {
+    claude: bool,
     codex: bool,
     antigravity: bool,
     cursor: usize,
 }
-impl Default for SetupSelection {
-    fn default() -> Self {
-        Self {
-            codex: true,
-            antigravity: true,
-            cursor: 0,
-        }
-    }
-}
 impl SetupSelection {
     fn providers(&self) -> Vec<&'static str> {
         [
+            self.claude.then_some("claude"),
             self.codex.then_some("codex"),
             self.antigravity.then_some("antigravity"),
         ]
         .into_iter()
         .flatten()
         .collect()
+    }
+
+    fn move_cursor(&mut self, forward: bool) {
+        self.cursor = if forward {
+            (self.cursor + 1).min(2)
+        } else {
+            self.cursor.saturating_sub(1)
+        };
+    }
+
+    fn toggle_cursor(&mut self) {
+        match self.cursor {
+            0 => self.claude = !self.claude,
+            1 => self.codex = !self.codex,
+            _ => self.antigravity = !self.antigravity,
+        }
     }
 }
 
@@ -1487,6 +1411,7 @@ fn setup_chrome(frame: &mut Frame, subtitle: &str, active: usize, hints: &[(&str
         rows[0],
     );
     frame.render_widget(Paragraph::new(setup_stepper(active)), rows[1]);
+    draw_hairline(frame, rows[2]);
     let mut hint_spans = vec![];
     for (key, label) in hints {
         hint_spans.push(Span::styled(
@@ -1508,7 +1433,8 @@ fn draw_setup_select(frame: &mut Frame, selection: &SetupSelection) {
         "Setup \u{b7} choose provider",
         0,
         &[
-            ("\u{2191}\u{2193}", "Select"),
+            ("\u{2190}\u{2191}\u{2193}\u{2192}", "Select"),
+            ("Click", "Toggle"),
             ("Space", "Toggle"),
             ("Enter", "Continue"),
             ("Esc", "Cancel"),
@@ -1519,7 +1445,7 @@ fn draw_setup_select(frame: &mut Frame, selection: &SetupSelection) {
         .constraints([
             Constraint::Length(1),
             Constraint::Length(2),
-            Constraint::Length(8),
+            Constraint::Length(12),
             Constraint::Min(0),
         ])
         .split(area);
@@ -1532,17 +1458,19 @@ fn draw_setup_select(frame: &mut Frame, selection: &SetupSelection) {
     );
     frame.render_widget(
         Paragraph::new(Line::from(Span::styled(
-            "Select with \u{2191} \u{2193}, Space to toggle, Enter to continue. Nothing is downloaded and no browser opens until you confirm.",
+            "Select with arrow keys or click, Space to toggle, Enter to continue. Nothing is downloaded and no browser opens until you confirm.",
             Style::default().fg(c_meta()),
         )))
         .wrap(Wrap { trim: false }),
         rows[1],
     );
-    let cards = Layout::default()
-        .direction(Direction::Horizontal)
-        .constraints([Constraint::Ratio(1, 2), Constraint::Ratio(1, 2)])
-        .split(rows[2]);
     let providers = [
+        (
+            "Claude",
+            selection.claude,
+            "Anthropic Claude Code quota windows",
+            "Local backend \u{b7} OAuth sign-in",
+        ),
         (
             "Codex",
             selection.codex,
@@ -1556,18 +1484,38 @@ fn draw_setup_select(frame: &mut Frame, selection: &SetupSelection) {
             "Local CLI backend \u{b7} OAuth sign-in",
         ),
     ];
+    let cards = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(4),
+            Constraint::Length(4),
+            Constraint::Length(4),
+        ])
+        .split(rows[2]);
     for (index, (name, checked, description, meta)) in providers.into_iter().enumerate() {
         let focused = selection.cursor == index;
-        let block = Block::default()
-            .borders(Borders::ALL)
-            .border_style(Style::default().fg(if focused { c_accent() } else { c_hair() }));
+        let block = Block::default().borders(Borders::ALL).border_style(
+            Style::default()
+                .fg(if focused { c_accent() } else { c_hair() })
+                .add_modifier(if focused {
+                    Modifier::BOLD
+                } else {
+                    Modifier::empty()
+                }),
+        );
         let inner = block.inner(cards[index]);
         frame.render_widget(block, cards[index]);
         let lines = vec![
             Line::from(vec![
                 Span::styled(
-                    if focused { "\u{203a} " } else { "  " },
-                    Style::default().fg(c_accent()),
+                    if focused { "\u{25b6}\u{25b6} " } else { "   " },
+                    Style::default()
+                        .fg(if focused { c_accent() } else { c_hair() })
+                        .add_modifier(if focused {
+                            Modifier::BOLD
+                        } else {
+                            Modifier::empty()
+                        }),
                 ),
                 Span::styled(
                     if checked { "[x] " } else { "[ ] " },
@@ -1575,17 +1523,32 @@ fn draw_setup_select(frame: &mut Frame, selection: &SetupSelection) {
                 ),
                 badge(name),
             ]),
-            Line::from(""),
             Line::from(Span::styled(
-                description.to_string(),
-                Style::default().fg(c_dim()),
-            )),
-            Line::from(Span::styled(
-                meta.to_string(),
+                format!("     {description} \u{b7} {meta}"),
                 Style::default().fg(c_faint()),
             )),
         ];
         frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
+    }
+}
+
+fn setup_provider_at(area: Rect, column: u16, row: u16) -> Option<usize> {
+    let content_y = area.y.saturating_add(3);
+    let cards_y = content_y.saturating_add(3);
+    if column < area.x || column >= area.right() || row < cards_y {
+        return None;
+    }
+    let index = ((row - cards_y) / 4) as usize;
+    (index < 3 && row < cards_y.saturating_add(12)).then_some(index)
+}
+
+fn handle_setup_mouse(selection: &mut SetupSelection, mouse: MouseEvent, area: Rect) {
+    if !matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left)) {
+        return;
+    }
+    if let Some(index) = setup_provider_at(area, mouse.column, mouse.row) {
+        selection.cursor = index;
+        selection.toggle_cursor();
     }
 }
 fn centered_rect(width: u16, height: u16, area: ratatui::layout::Rect) -> ratatui::layout::Rect {
@@ -1721,35 +1684,38 @@ fn select_providers_tui(terminal: &mut AppTerminal) -> Result<Option<SetupSelect
     let mut selection = SetupSelection::default();
     loop {
         terminal.draw(|frame| draw_setup_select(frame, &selection))?;
-        if let Event::Key(key) = event::read()? {
-            if key.kind != KeyEventKind::Press {
-                continue;
-            }
-            match key.code {
-                KeyCode::Up | KeyCode::Char('k') => {
-                    selection.cursor = selection.cursor.saturating_sub(1)
+        match event::read()? {
+            Event::Key(key) => {
+                if key.kind != KeyEventKind::Press {
+                    continue;
                 }
-                KeyCode::Down | KeyCode::Char('j') => {
-                    selection.cursor = (selection.cursor + 1).min(1)
-                }
-                KeyCode::Char(' ') => {
-                    if selection.cursor == 0 {
-                        selection.codex = !selection.codex
-                    } else {
-                        selection.antigravity = !selection.antigravity
+                match key.code {
+                    KeyCode::Up | KeyCode::Left | KeyCode::Char('k') | KeyCode::Char('h') => {
+                        selection.move_cursor(false)
                     }
-                }
-                KeyCode::Enter => {
-                    if selection.providers().is_empty() {
-                        continue;
+                    KeyCode::Down | KeyCode::Right | KeyCode::Char('j') | KeyCode::Char('l') => {
+                        selection.move_cursor(true)
                     }
-                    return Ok(Some(selection));
+                    KeyCode::Char(' ') => selection.toggle_cursor(),
+                    KeyCode::Enter => {
+                        if selection.providers().is_empty() {
+                            continue;
+                        }
+                        return Ok(Some(selection));
+                    }
+                    KeyCode::Esc | KeyCode::Char('q') => return Ok(None),
+                    _ => {}
                 }
-                KeyCode::Esc | KeyCode::Char('q') => {
-                    return Ok(None);
-                }
-                _ => {}
             }
+            Event::Mouse(mouse) => {
+                let size = terminal.size()?;
+                handle_setup_mouse(
+                    &mut selection,
+                    mouse,
+                    Rect::new(0, 0, size.width, size.height),
+                )
+            }
+            _ => {}
         }
     }
 }
@@ -1866,6 +1832,89 @@ fn draw_oauth_tui(frame: &mut Frame, provider: &str, logs: &[String], input: &st
     );
 }
 
+fn countdown_seconds(deadline: Instant) -> u64 {
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        0
+    } else {
+        remaining.as_secs().saturating_add(1)
+    }
+}
+
+fn draw_dashboard_return_tui(frame: &mut Frame, message: &str, seconds: u64) {
+    let area = setup_chrome(
+        frame,
+        "Setup \u{b7} complete",
+        4,
+        &[("Enter", "Return now"), ("Esc", "Return now")],
+    );
+    let rows = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(1),
+            Constraint::Length(2),
+            Constraint::Length(1),
+            Constraint::Min(0),
+        ])
+        .split(area);
+    frame.render_widget(
+        Paragraph::new(Line::from(Span::styled(
+            "✓ PROVIDERS CONNECTED",
+            Style::default().fg(c_ok()).add_modifier(Modifier::BOLD),
+        ))),
+        rows[0],
+    );
+    frame.render_widget(
+        Paragraph::new(Line::from(Span::styled(
+            message.to_string(),
+            Style::default().fg(c_meta()),
+        )))
+        .wrap(Wrap { trim: false }),
+        rows[1],
+    );
+    frame.render_widget(
+        Paragraph::new(Line::from(vec![
+            Span::styled(
+                format!("Returning to dashboard in {seconds}s"),
+                Style::default().fg(c_bright()).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                "  Live quota will load there.",
+                Style::default().fg(c_faint()),
+            ),
+        ])),
+        rows[2],
+    );
+}
+
+fn show_dashboard_return_countdown(terminal: &mut AppTerminal, message: &str) -> Result<()> {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let seconds = countdown_seconds(deadline);
+        terminal.draw(|frame| draw_dashboard_return_tui(frame, message, seconds))?;
+        if seconds == 0 {
+            return Ok(());
+        }
+        if !event::poll(Duration::from_millis(100))? {
+            continue;
+        }
+        match event::read()? {
+            Event::Key(key)
+                if key.kind == KeyEventKind::Press
+                    && matches!(key.code, KeyCode::Enter | KeyCode::Esc | KeyCode::Char('q')) =>
+            {
+                return Ok(());
+            }
+            Event::Mouse(mouse)
+                if matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left)) =>
+            {
+                return Ok(());
+            }
+            _ => {}
+        }
+    }
+}
+
 fn run_login_tui(
     terminal: &mut AppTerminal,
     binary: &Path,
@@ -1926,6 +1975,7 @@ fn run_login_tui(
 
 fn selection_from_providers(providers: Vec<String>) -> SetupSelection {
     SetupSelection {
+        claude: providers.iter().any(|value| value == "claude"),
         codex: providers.iter().any(|value| value == "codex"),
         antigravity: providers.iter().any(|value| value == "antigravity"),
         cursor: 0,
@@ -2047,12 +2097,16 @@ fn setup_interactive(config_path: PathBuf, forced: Option<Vec<String>>) -> Resul
     }
     enable_raw_mode()?;
     let mut stdout = io::stdout();
-    execute!(stdout, EnterAlternateScreen)?;
+    execute!(stdout, EnterAlternateScreen, EnableMouseCapture)?;
     let backend = CrosstermBackend::new(stdout);
     let mut terminal = Terminal::new(backend)?;
     let result = setup_tui(&mut terminal, &config_path, forced);
     disable_raw_mode()?;
-    execute!(terminal.backend_mut(), LeaveAlternateScreen)?;
+    execute!(
+        terminal.backend_mut(),
+        DisableMouseCapture,
+        LeaveAlternateScreen
+    )?;
     terminal.show_cursor()?;
     if let Some(message) = result? {
         println!("{message}");
@@ -2105,6 +2159,19 @@ fn c_hair() -> Color {
 }
 fn c_focus() -> Color {
     rgb(0x2f, 0x6f, 0x6a)
+}
+
+fn draw_hairline(frame: &mut Frame, area: Rect) {
+    if area.width == 0 || area.height == 0 {
+        return;
+    }
+    frame.render_widget(
+        Paragraph::new(Line::from(Span::styled(
+            "─".repeat(area.width as usize),
+            Style::default().fg(c_hair()),
+        ))),
+        area,
+    );
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -2209,6 +2276,14 @@ fn codex_explanation(key: &str) -> &'static str {
     }
 }
 
+fn codex_window_title(key: &str, label: &str) -> String {
+    match key {
+        "5h" => "5 hour rolling window".to_string(),
+        "7d" => "7 day rolling window".to_string(),
+        _ => label.to_string(),
+    }
+}
+
 // Flat block bar rendered as text spans (always paired with % text elsewhere).
 fn text_bar(ratio: f64, width: usize, fill: Color) -> Vec<Span<'static>> {
     let width = width.max(1);
@@ -2272,6 +2347,7 @@ struct App {
     last_refreshed: String,
     refreshing: bool,
     refresh_failed: bool,
+    loading_frame: usize,
     flash: bool,
     scroll: u16,
 }
@@ -2289,6 +2365,7 @@ impl App {
             last_refreshed: now_clock(),
             refreshing: false,
             refresh_failed: false,
+            loading_frame: 0,
             flash: false,
             scroll: 0,
         };
@@ -2367,8 +2444,14 @@ impl App {
     }
 }
 
+type UsageLoadResult = std::result::Result<UsageReport, String>;
+
 fn now_clock() -> String {
     Local::now().format("%H:%M:%S").to_string()
+}
+
+fn loading_glyph(frame: usize) -> &'static str {
+    ["◐", "◓", "◑", "◒"][frame % 4]
 }
 
 fn layout_mode(width: u16) -> LayoutMode {
@@ -2392,14 +2475,16 @@ fn provider_order(entries: &[NavEntry]) -> Vec<String> {
 }
 
 fn draw_header(frame: &mut Frame, area: Rect, app: &App) {
-    let subtitle = "Local quota dashboard";
-    let left = Line::from(vec![
+    let rows = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Length(1), Constraint::Min(0)])
+        .split(area);
+    let brand = Line::from(vec![
         Span::styled(
             "\u{25aa} QOTA",
             Style::default().fg(c_accent()).add_modifier(Modifier::BOLD),
         ),
-        Span::raw("  "),
-        Span::styled(subtitle, Style::default().fg(c_faint())),
+        Span::styled("  Local quota dashboard", Style::default().fg(c_faint())),
     ]);
     let mut right = vec![];
     if app.flash {
@@ -2413,7 +2498,10 @@ fn draw_header(frame: &mut Frame, area: Rect, app: &App) {
         Style::default().fg(c_meta()),
     ));
     let (refresh_text, refresh_color) = if app.refreshing {
-        ("refreshing\u{2026}".to_string(), c_info())
+        (
+            format!("{} loading", loading_glyph(app.loading_frame)),
+            c_info(),
+        )
     } else if app.refresh_failed {
         (format!("\u{26a0} {}", truncate(&app.status, 40)), c_err())
     } else {
@@ -2430,12 +2518,13 @@ fn draw_header(frame: &mut Frame, area: Rect, app: &App) {
     let columns = Layout::default()
         .direction(Direction::Horizontal)
         .constraints([Constraint::Percentage(50), Constraint::Percentage(50)])
-        .split(area);
-    frame.render_widget(Paragraph::new(left), columns[0]);
+        .split(rows[0]);
+    frame.render_widget(Paragraph::new(brand), columns[0]);
     frame.render_widget(
         Paragraph::new(Line::from(right)).alignment(Alignment::Right),
         columns[1],
     );
+    draw_hairline(frame, rows[1]);
 }
 
 fn draw_tabs(frame: &mut Frame, area: Rect, app: &App) {
@@ -2464,10 +2553,13 @@ fn draw_rail(frame: &mut Frame, area: Rect, app: &App, focused: bool) {
     let inner = block.inner(area);
     frame.render_widget(block, area);
 
-    let mut lines = vec![Line::from(Span::styled(
-        "ACCOUNTS",
-        Style::default().fg(c_meta()).add_modifier(Modifier::BOLD),
-    ))];
+    let mut lines = vec![
+        Line::from(Span::styled(
+            "ACCOUNTS",
+            Style::default().fg(c_bright()).add_modifier(Modifier::BOLD),
+        )),
+        Line::from(""),
+    ];
     if app.entries.is_empty() {
         lines.push(Line::from(Span::styled(
             "No accounts yet",
@@ -2583,6 +2675,20 @@ fn empty_main_lines() -> Vec<Line<'static>> {
     ]
 }
 
+fn loading_main_lines(frame: usize) -> Vec<Line<'static>> {
+    vec![
+        Line::from(""),
+        Line::from(Span::styled(
+            format!("{} Loading live quota", loading_glyph(frame)),
+            Style::default().fg(c_info()).add_modifier(Modifier::BOLD),
+        )),
+        Line::from(Span::styled(
+            "Contacting the local backend. Setup remains available with s.",
+            Style::default().fg(c_meta()),
+        )),
+    ]
+}
+
 fn error_main_lines(entry: &NavEntry, error: &ReportError, details: bool) -> Vec<Line<'static>> {
     let mut lines = vec![
         account_header_line(entry),
@@ -2647,103 +2753,6 @@ fn error_main_lines(entry: &NavEntry, error: &ReportError, details: bool) -> Vec
     lines
 }
 
-fn antigravity_main_lines(
-    entry: &NavEntry,
-    snapshot: &AccountSnapshot,
-    width: u16,
-) -> Vec<Line<'static>> {
-    let width = width.max(24) as usize;
-    let name_width = (width * 28 / 100).clamp(12, 20);
-    // Truthful state text is never truncated; optional columns are dropped instead.
-    let state_width = snapshot
-        .windows
-        .iter()
-        .map(|window| window_state_text(window).chars().count())
-        .max()
-        .unwrap_or(26)
-        .min(width.saturating_sub(name_width + 2));
-    let mut lines = vec![account_header_line(entry), Line::from("")];
-    let mut current_group: Option<String> = None;
-    let mut group_started = false;
-    for window in &snapshot.windows {
-        if window.group != current_group {
-            current_group = window.group.clone();
-            let label = current_group.clone().unwrap_or_else(|| "Quota".to_string());
-            if group_started {
-                lines.push(Line::from(""));
-            }
-            group_started = true;
-            lines.push(Line::from(Span::styled(
-                label,
-                Style::default()
-                    .fg(c_bright())
-                    .add_modifier(Modifier::BOLD | Modifier::UNDERLINED),
-            )));
-        }
-        let mut spans = vec![Span::styled(
-            format!(
-                "{:<width$} ",
-                truncate(&window.label, name_width),
-                width = name_width
-            ),
-            Style::default().fg(c_text()).add_modifier(Modifier::BOLD),
-        )];
-        let state = window_state_text(window);
-        let state_color = if window.percent_used.is_some() {
-            c_dim()
-        } else {
-            c_meta()
-        };
-        spans.push(Span::styled(
-            format!("{state:<state_width$} "),
-            Style::default().fg(state_color),
-        ));
-        // Optional columns are placed while they fit; anything left moves to a
-        // continuation line so reset times and efforts are never silently dropped.
-        let mut room = width.saturating_sub(name_width + state_width + 2);
-        // Bar only when measured (never derive a fill level from a remaining fraction).
-        if let Some(used) = window.percent_used
-            && room >= 13
-        {
-            spans.extend(text_bar(used / 100.0, 12, threshold_color(used)));
-            spans.push(Span::raw(" "));
-            room -= 13;
-        }
-        let mut overflow: Vec<Span<'static>> = vec![];
-        let mut push_meta = |text: String, spans: &mut Vec<Span<'static>>, room: &mut usize| {
-            let cost = text.chars().count();
-            let style = Style::default().fg(c_meta());
-            if overflow.is_empty() && *room >= cost {
-                *room -= cost;
-                spans.push(Span::styled(text, style));
-            } else {
-                overflow.push(Span::styled(text, style));
-            }
-        };
-        if let Some(reset) = reset_label(window.resets_at.as_deref()) {
-            push_meta(format!("\u{27f3} {reset} "), &mut spans, &mut room);
-        }
-        if let Some(efforts) = &window.efforts {
-            for effort in efforts {
-                push_meta(format!("[{}] ", title(effort)), &mut spans, &mut room);
-            }
-        }
-        lines.push(Line::from(spans));
-        if !overflow.is_empty() {
-            let mut continuation = vec![Span::raw(" ".repeat(name_width.min(4)))];
-            continuation.extend(overflow);
-            lines.push(Line::from(continuation));
-        }
-    }
-    if entry.health == Health::Partial {
-        lines.push(Line::from(Span::styled(
-            "\u{25d0} Reset times shown where the provider supplied them; no measured usage.",
-            Style::default().fg(c_warn()),
-        )));
-    }
-    lines
-}
-
 fn codex_compact_lines(entry: &NavEntry, snapshot: &AccountSnapshot) -> Vec<Line<'static>> {
     let mut lines = vec![account_header_line(entry), Line::from("")];
     for window in &snapshot.windows {
@@ -2781,111 +2790,237 @@ fn codex_compact_lines(entry: &NavEntry, snapshot: &AccountSnapshot) -> Vec<Line
     lines
 }
 
+fn quota_card_rects(area: Rect, count: usize) -> Vec<Rect> {
+    // Cards hold five content rows plus borders. Keep multi-window Claude and
+    // Codex cards compact instead of stretching each to the panel bottom.
+    let card_area = Rect::new(area.x, area.y, area.width, area.height.min(7));
+    if count > 1 && area.width >= 82 {
+        let constraints: Vec<Constraint> = (0..count)
+            .map(|_| Constraint::Ratio(1, count as u32))
+            .collect();
+        Layout::default()
+            .direction(Direction::Horizontal)
+            .constraints(constraints)
+            .split(card_area)
+            .iter()
+            .enumerate()
+            .map(|(index, rect)| {
+                if index + 1 < count {
+                    Rect::new(rect.x, rect.y, rect.width.saturating_sub(1), rect.height)
+                } else {
+                    *rect
+                }
+            })
+            .collect()
+    } else {
+        let constraints: Vec<Constraint> = (0..count).map(|_| Constraint::Length(7)).collect();
+        Layout::default()
+            .direction(Direction::Vertical)
+            .constraints(constraints)
+            .split(card_area)
+            .to_vec()
+    }
+}
+
+fn draw_quota_card(
+    frame: &mut Frame,
+    area: Rect,
+    window: &QuotaWindow,
+    title: String,
+    explanation: &str,
+) {
+    let card = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(c_hair()));
+    let inner = card.inner(area);
+    frame.render_widget(card, area);
+    let card_rows = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(1),
+            Constraint::Length(1),
+            Constraint::Length(1),
+            Constraint::Length(1),
+            Constraint::Min(0),
+        ])
+        .split(inner);
+
+    let (value_color, band) = match window.percent_used {
+        Some(used) => (threshold_color(used), band_label(used)),
+        None => (c_meta(), "no data"),
+    };
+    let title_width = inner.width as usize;
+    let band_text = band.to_uppercase();
+    let gap = title_width.saturating_sub(title.chars().count() + band_text.chars().count());
+    let title_spans = vec![
+        Span::styled(
+            truncate(
+                &title,
+                title_width.saturating_sub(band_text.chars().count() + 1),
+            ),
+            Style::default().fg(c_dim()).add_modifier(Modifier::BOLD),
+        ),
+        Span::raw(" ".repeat(gap.max(1))),
+        Span::styled(band_text, Style::default().fg(value_color)),
+    ];
+    frame.render_widget(Paragraph::new(Line::from(title_spans)), card_rows[0]);
+    let headline = match window.percent_used {
+        Some(used) => Line::from(vec![
+            Span::styled(
+                format!("{} used", fmt_pct(used)),
+                Style::default()
+                    .fg(value_color)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                format!("   {} remaining", fmt_pct(100.0 - used)),
+                Style::default().fg(c_faint()),
+            ),
+        ]),
+        None => Line::from(Span::styled(
+            window_state_text(window),
+            Style::default().fg(c_meta()),
+        )),
+    };
+    frame.render_widget(Paragraph::new(headline), card_rows[1]);
+    if let Some(used) = window.percent_used {
+        frame.render_widget(
+            Paragraph::new(Line::from(text_bar(
+                used / 100.0,
+                card_rows[2].width as usize,
+                value_color,
+            ))),
+            card_rows[2],
+        );
+    }
+    if let Some(reset) = reset_label(window.resets_at.as_deref()) {
+        frame.render_widget(
+            Paragraph::new(Line::from(Span::styled(
+                format!("\u{27f3} {reset}"),
+                Style::default().fg(c_meta()),
+            ))),
+            card_rows[3],
+        );
+    }
+    frame.render_widget(
+        Paragraph::new(Line::from(Span::styled(
+            explanation.to_string(),
+            Style::default().fg(c_faint()),
+        )))
+        .wrap(Wrap { trim: false }),
+        card_rows[4],
+    );
+}
+
 fn draw_codex_cards(frame: &mut Frame, area: Rect, entry: &NavEntry, snapshot: &AccountSnapshot) {
     let rows = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
             Constraint::Length(1),
             Constraint::Length(1),
-            Constraint::Length(9),
+            Constraint::Min(0),
+        ])
+        .split(area);
+    frame.render_widget(Paragraph::new(account_header_line(entry)), rows[0]);
+    for (window, card_area) in snapshot
+        .windows
+        .iter()
+        .zip(quota_card_rects(rows[2], snapshot.windows.len()))
+    {
+        draw_quota_card(
+            frame,
+            card_area,
+            window,
+            codex_window_title(&window.key, &window.label),
+            codex_explanation(&window.key),
+        );
+    }
+}
+
+fn antigravity_card_groups(
+    snapshot: &AccountSnapshot,
+) -> Vec<(String, Option<String>, Vec<&QuotaWindow>)> {
+    let mut groups: Vec<(String, Option<String>, Vec<&QuotaWindow>)> = vec![];
+    for window in &snapshot.windows {
+        let name = window
+            .group
+            .clone()
+            .unwrap_or_else(|| "Antigravity Models".to_string());
+        if groups.last().is_none_or(|group| group.0 != name) {
+            groups.push((name, window.group_description.clone(), vec![]));
+        }
+        groups.last_mut().expect("group inserted").2.push(window);
+    }
+    groups
+}
+
+fn draw_antigravity_cards(
+    frame: &mut Frame,
+    area: Rect,
+    entry: &NavEntry,
+    snapshot: &AccountSnapshot,
+) {
+    let rows = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(1),
+            Constraint::Length(1),
             Constraint::Min(0),
         ])
         .split(area);
     frame.render_widget(Paragraph::new(account_header_line(entry)), rows[0]);
 
-    let count = snapshot.windows.len().max(1);
-    let constraints: Vec<Constraint> = (0..count)
-        .map(|_| Constraint::Ratio(1, count as u32))
-        .collect();
-    let columns = Layout::default()
-        .direction(Direction::Horizontal)
-        .constraints(constraints)
-        .split(rows[2]);
-
-    for (index, window) in snapshot.windows.iter().enumerate() {
-        let Some(column) = columns.get(index) else {
-            continue;
-        };
-        let card = Block::default()
-            .borders(Borders::ALL)
-            .border_style(Style::default().fg(c_hair()));
-        let inner = card.inner(*column);
-        frame.render_widget(card, *column);
-        let card_rows = Layout::default()
-            .direction(Direction::Vertical)
-            .constraints([
-                Constraint::Length(1),
-                Constraint::Length(1),
-                Constraint::Length(1),
-                Constraint::Length(1),
-                Constraint::Min(0),
-            ])
-            .split(inner);
-
-        let (value_color, band) = match window.percent_used {
-            Some(used) => (threshold_color(used), band_label(used)),
-            None => (c_meta(), "no data"),
-        };
-        let mut title_spans = vec![Span::styled(
-            truncate(&window.label, inner.width as usize),
-            Style::default().fg(c_dim()).add_modifier(Modifier::BOLD),
-        )];
-        // Band label is supplementary; drop it before truncating the window name.
-        if inner.width as usize >= window.label.chars().count() + band.len() + 2 {
-            title_spans.push(Span::raw("  "));
-            title_spans.push(Span::styled(
-                band.to_uppercase(),
-                Style::default().fg(value_color),
-            ));
-        }
-        frame.render_widget(Paragraph::new(Line::from(title_spans)), card_rows[0]);
-        let headline = match window.percent_used {
-            Some(used) => Line::from(vec![
-                Span::styled(
-                    format!("{} used", fmt_pct(used)),
-                    Style::default()
-                        .fg(value_color)
-                        .add_modifier(Modifier::BOLD),
-                ),
-                Span::styled(
-                    format!("   {} remaining", fmt_pct(100.0 - used)),
-                    Style::default().fg(c_faint()),
-                ),
-            ]),
-            None => Line::from(Span::styled(
-                window_state_text(window),
-                Style::default().fg(c_meta()),
-            )),
-        };
-        frame.render_widget(Paragraph::new(headline), card_rows[1]);
-        // Bar only when measured; a remaining fraction never becomes a fill level.
-        if let Some(used) = window.percent_used {
-            frame.render_widget(
-                Paragraph::new(Line::from(text_bar(
-                    used / 100.0,
-                    card_rows[2].width as usize,
-                    value_color,
-                ))),
-                card_rows[2],
-            );
-        }
-        if let Some(reset) = reset_label(window.resets_at.as_deref()) {
-            frame.render_widget(
-                Paragraph::new(Line::from(Span::styled(
-                    format!("\u{27f3} {reset}"),
-                    Style::default().fg(c_meta()),
-                ))),
-                card_rows[3],
-            );
+    let content = rows[2];
+    let mut y = content.y;
+    for (group, description, windows) in antigravity_card_groups(snapshot) {
+        if y >= content.bottom() {
+            break;
         }
         frame.render_widget(
             Paragraph::new(Line::from(Span::styled(
-                codex_explanation(&window.key),
-                Style::default().fg(c_faint()),
-            )))
-            .wrap(Wrap { trim: false }),
-            card_rows[4],
+                group,
+                Style::default().fg(c_bright()).add_modifier(Modifier::BOLD),
+            ))),
+            Rect::new(content.x, y, content.width, 1),
         );
+        y = y.saturating_add(1);
+        draw_hairline(frame, Rect::new(content.x, y, content.width, 1));
+        y = y.saturating_add(1);
+        if let Some(description) = &description {
+            frame.render_widget(
+                Paragraph::new(Line::from(Span::styled(
+                    truncate(description, content.width as usize),
+                    Style::default().fg(c_faint()),
+                ))),
+                Rect::new(content.x, y, content.width, 1),
+            );
+            y = y.saturating_add(1);
+        }
+        let window_count = windows.len();
+        let card_height = if window_count > 1 && content.width >= 82 {
+            7
+        } else {
+            7 * window_count as u16
+        };
+        let card_area = Rect::new(
+            content.x,
+            y,
+            content.width,
+            card_height.min(content.bottom().saturating_sub(y)),
+        );
+        for (window, card) in windows
+            .into_iter()
+            .zip(quota_card_rects(card_area, window_count))
+        {
+            draw_quota_card(
+                frame,
+                card,
+                window,
+                window.label.clone(),
+                "Provider-defined shared quota pool.",
+            );
+        }
+        y = y.saturating_add(card_height + 1);
     }
 }
 
@@ -2913,7 +3048,12 @@ fn draw_main_lines(frame: &mut Frame, area: Rect, lines: Vec<Line<'static>>, scr
 
 fn draw_main(frame: &mut Frame, area: Rect, app: &App, short: bool) {
     let Some(entry) = app.selected_entry() else {
-        draw_main_lines(frame, area, empty_main_lines(), app.scroll);
+        let lines = if app.refreshing && app.report.is_none() {
+            loading_main_lines(app.loading_frame)
+        } else {
+            empty_main_lines()
+        };
+        draw_main_lines(frame, area, lines, app.scroll);
         return;
     };
     let report = app.report.as_ref();
@@ -2935,21 +3075,15 @@ fn draw_main(frame: &mut Frame, area: Rect, app: &App, short: bool) {
         draw_main_lines(frame, area, empty_main_lines(), app.scroll);
         return;
     };
-    let is_codex = entry.provider.eq_ignore_ascii_case("codex");
-    if is_codex && !short {
+    if !short && entry.provider.eq_ignore_ascii_case("antigravity") {
+        draw_antigravity_cards(frame, area, entry, snapshot);
+    } else if !short {
         draw_codex_cards(frame, area, entry, snapshot);
-    } else if is_codex {
-        draw_main_lines(
-            frame,
-            area,
-            codex_compact_lines(entry, snapshot),
-            app.scroll,
-        );
     } else {
         draw_main_lines(
             frame,
             area,
-            antigravity_main_lines(entry, snapshot, area.width),
+            codex_compact_lines(entry, snapshot),
             app.scroll,
         );
     }
@@ -2962,14 +3096,23 @@ fn draw_status(frame: &mut Frame, area: Rect, app: &App, focused: bool) {
     let inner = block.inner(area);
     frame.render_widget(block, area);
 
-    let mut lines = vec![Line::from(Span::styled(
-        "STATUS",
-        Style::default().fg(c_meta()).add_modifier(Modifier::BOLD),
-    ))];
+    let mut lines = vec![
+        Line::from(Span::styled(
+            "STATUS",
+            Style::default().fg(c_bright()).add_modifier(Modifier::BOLD),
+        )),
+        Line::from(""),
+    ];
     if app.entries.is_empty() {
         lines.push(Line::from(Span::styled(
-            "Nothing to monitor yet.",
-            Style::default().fg(c_meta()).add_modifier(Modifier::ITALIC),
+            if app.refreshing {
+                format!("{} Loading accounts…", loading_glyph(app.loading_frame))
+            } else {
+                "Nothing to monitor yet.".to_string()
+            },
+            Style::default()
+                .fg(if app.refreshing { c_info() } else { c_meta() })
+                .add_modifier(Modifier::ITALIC),
         )));
         frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
         return;
@@ -3062,29 +3205,35 @@ fn draw_status(frame: &mut Frame, area: Rect, app: &App, focused: bool) {
     frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
 }
 
-fn draw_footer(frame: &mut Frame, area: Rect, app: &App) {
-    let hints: &[(&str, &str)] = if app.help {
+fn footer_hints(app: &App, width: u16) -> &'static [(&'static str, &'static str)] {
+    if app.help {
         &[("Esc", "Close"), ("?", "Close")]
-    } else if area.width < 88 {
+    } else if width < 88 {
         &[
             ("r", "Refresh"),
-            ("a", "Accounts"),
-            ("s", "Setup"),
+            ("n", "Add account"),
+            ("\u{2191}\u{2193}", "Select"),
             ("?", "Help"),
             ("q", "Quit"),
         ]
     } else {
         &[
             ("r", "Refresh"),
-            ("a", "Accounts"),
-            ("s", "Setup"),
             ("\u{2191}\u{2193}", "Select"),
             ("Tab", "Panel"),
-            ("d", "Details"),
             ("?", "Help"),
             ("q", "Quit"),
         ]
-    };
+    }
+}
+
+fn draw_footer(frame: &mut Frame, area: Rect, app: &App) {
+    let rows = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Length(1), Constraint::Min(0)])
+        .split(area);
+    draw_hairline(frame, rows[0]);
+    let hints = footer_hints(app, area.width);
     let mut spans = vec![];
     for (key, label) in hints {
         spans.push(Span::styled(
@@ -3096,7 +3245,174 @@ fn draw_footer(frame: &mut Frame, area: Rect, app: &App) {
             Style::default().fg(c_meta()),
         ));
     }
-    frame.render_widget(Paragraph::new(Line::from(spans)), area);
+    frame.render_widget(Paragraph::new(Line::from(spans)), rows[1]);
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DashboardMouseAction {
+    None,
+    Refresh,
+    Setup,
+    Quit,
+}
+
+fn rail_entry_at(app: &App, area: Rect, column: u16, row: u16) -> Option<usize> {
+    if column < area.x || column >= area.right().saturating_sub(1) {
+        return None;
+    }
+    // `draw_rail` starts with ACCOUNTS plus one spacer, then draws every
+    // provider heading and account on consecutive rows. Keep this map aligned.
+    let mut line = area.y.saturating_add(2); // first provider heading
+    for provider in provider_order(&app.entries) {
+        if row == line {
+            return app
+                .entries
+                .iter()
+                .position(|entry| entry.provider == provider);
+        }
+        line = line.saturating_add(1); // first account row
+        for (index, entry) in app.entries.iter().enumerate() {
+            if entry.provider != provider {
+                continue;
+            }
+            if row == line {
+                return Some(index);
+            }
+            line = line.saturating_add(1);
+        }
+    }
+    None
+}
+
+fn tab_entry_at(app: &App, area: Rect, column: u16) -> Option<usize> {
+    let mut x = area.x;
+    for provider in provider_order(&app.entries) {
+        let width = title(&provider).chars().count() as u16 + 3;
+        if column >= x && column < x.saturating_add(width) {
+            return app
+                .entries
+                .iter()
+                .position(|entry| entry.provider == provider);
+        }
+        x = x.saturating_add(width + 1);
+    }
+    None
+}
+
+fn footer_action_at(app: &App, area: Rect, column: u16, row: u16) -> DashboardMouseAction {
+    if row != area.bottom().saturating_sub(1) || app.help {
+        return DashboardMouseAction::None;
+    }
+    let mut x = area.x;
+    for (key, label) in footer_hints(app, area.width) {
+        let width = (key.chars().count() + label.chars().count() + 4) as u16;
+        if column >= x && column < x.saturating_add(width) {
+            return match *key {
+                "r" => DashboardMouseAction::Refresh,
+                "q" => DashboardMouseAction::Quit,
+                "?" => DashboardMouseAction::None,
+                _ => DashboardMouseAction::None,
+            };
+        }
+        x = x.saturating_add(width);
+    }
+    DashboardMouseAction::None
+}
+
+fn handle_dashboard_mouse(app: &mut App, mouse: MouseEvent, area: Rect) -> DashboardMouseAction {
+    let short = area.height <= 18;
+    let mode = layout_mode(area.width);
+    match mouse.kind {
+        MouseEventKind::ScrollDown => {
+            if short {
+                app.scroll = app.scroll.saturating_add(1);
+            } else {
+                app.move_selection(1);
+            }
+            return DashboardMouseAction::None;
+        }
+        MouseEventKind::ScrollUp => {
+            if short {
+                app.scroll = app.scroll.saturating_sub(1);
+            } else {
+                app.move_selection(-1);
+            }
+            return DashboardMouseAction::None;
+        }
+        MouseEventKind::Down(MouseButton::Left) => {}
+        _ => return DashboardMouseAction::None,
+    }
+    if app.help {
+        app.help = false;
+        return DashboardMouseAction::None;
+    }
+    let footer_y = area.y.saturating_add(area.height.saturating_sub(1));
+    let footer = Rect::new(
+        area.x,
+        area.y
+            .saturating_add(area.height.saturating_sub(DASHBOARD_FOOTER_HEIGHT)),
+        area.width,
+        DASHBOARD_FOOTER_HEIGHT,
+    );
+    let action = footer_action_at(app, footer, mouse.column, mouse.row);
+    if action != DashboardMouseAction::None {
+        return action;
+    }
+    if mouse.row == footer_y && mouse.column >= area.x && mouse.column < area.right() {
+        let hints = footer_hints(app, area.width);
+        let mut x = area.x;
+        for (key, label) in hints {
+            let width = (key.chars().count() + label.chars().count() + 4) as u16;
+            if mouse.column >= x && mouse.column < x.saturating_add(width) {
+                if *key == "?" {
+                    app.help = true;
+                }
+                return DashboardMouseAction::None;
+            }
+            x = x.saturating_add(width);
+        }
+    }
+    let body_y = area
+        .y
+        .saturating_add(DASHBOARD_HEADER_HEIGHT + u16::from(mode == LayoutMode::Narrow && !short));
+    let body_height = area
+        .height
+        .saturating_sub(body_y - area.y + DASHBOARD_FOOTER_HEIGHT);
+    let body = Rect::new(area.x, body_y, area.width, body_height);
+    if !short && matches!(mode, LayoutMode::Wide | LayoutMode::Medium) {
+        let rail = Rect::new(body.x, body.y, body.width.min(24), body.height);
+        if rail.contains((mouse.column, mouse.row).into())
+            && mouse.row >= rail.bottom().saturating_sub(2)
+        {
+            return DashboardMouseAction::Setup;
+        }
+        if let Some(index) = rail_entry_at(app, rail, mouse.column, mouse.row) {
+            app.selected = index;
+            app.focus = Focus::Rail;
+            app.details = false;
+            app.scroll = 0;
+        }
+    } else if mode == LayoutMode::Narrow
+        && !short
+        && mouse.row == area.y.saturating_add(DASHBOARD_HEADER_HEIGHT)
+    {
+        let tabs = Rect::new(
+            area.x,
+            area.y.saturating_add(DASHBOARD_HEADER_HEIGHT),
+            area.width,
+            1,
+        );
+        if let Some(index) = tab_entry_at(app, tabs, mouse.column) {
+            app.selected = index;
+            app.details = false;
+            app.scroll = 0;
+        }
+    } else if body.contains((mouse.column, mouse.row).into())
+        && app.selected_entry().map(|entry| entry.health) == Some(Health::Error)
+    {
+        app.details = !app.details;
+    }
+    DashboardMouseAction::None
 }
 
 fn draw_help(frame: &mut Frame, area: Rect) {
@@ -3106,7 +3422,7 @@ fn draw_help(frame: &mut Frame, area: Rect) {
         .borders(Borders::ALL)
         .border_style(Style::default().fg(c_focus()))
         .title(Span::styled(
-            " Keyboard ",
+            " Controls ",
             Style::default().fg(c_accent()).add_modifier(Modifier::BOLD),
         ));
     let inner = block.inner(modal);
@@ -3116,10 +3432,11 @@ fn draw_help(frame: &mut Frame, area: Rect) {
         ("Tab", "Switch panel"),
         ("Enter", "Open details / action"),
         ("r", "Refresh"),
-        ("a", "Manage accounts"),
-        ("n / s", "Add account / setup"),
+        ("n / +", "Add account"),
         ("?", "Help"),
         ("q", "Quit"),
+        ("Click", "Select accounts and actions"),
+        ("Wheel", "Move selection / scroll"),
     ];
     let mut lines = vec![];
     for (key, desc) in keys {
@@ -3146,12 +3463,12 @@ fn draw_dashboard(frame: &mut Frame, app: &App) {
     let mode = layout_mode(area.width);
     let narrow_tabs = mode == LayoutMode::Narrow && !short;
 
-    let mut vertical = vec![Constraint::Length(1)];
+    let mut vertical = vec![Constraint::Length(DASHBOARD_HEADER_HEIGHT)];
     if narrow_tabs {
         vertical.push(Constraint::Length(1));
     }
     vertical.push(Constraint::Min(0));
-    vertical.push(Constraint::Length(1));
+    vertical.push(Constraint::Length(DASHBOARD_FOOTER_HEIGHT));
     let rows = Layout::default()
         .direction(Direction::Vertical)
         .constraints(vertical)
@@ -3199,41 +3516,67 @@ fn draw_dashboard(frame: &mut Frame, app: &App) {
     }
 }
 
+fn start_usage_load(config_path: PathBuf, sender: mpsc::Sender<UsageLoadResult>) {
+    thread::spawn(move || {
+        let result = read_cpa_config(&config_path)
+            .and_then(|config| collect_usage(&config, None, 15_000))
+            .map_err(|error| error.to_string());
+        let _ = sender.send(result);
+    });
+}
+
+fn apply_usage_load(app: &mut App, result: UsageLoadResult) {
+    match result {
+        Ok(report) => {
+            app.set_report(Some(report));
+            app.status = "Live quota loaded".to_string();
+            app.refresh_failed = false;
+        }
+        Err(error) => {
+            app.status = format!("Live quota unavailable: {error}. Press s to connect providers.");
+            app.refresh_failed = true;
+        }
+    }
+    app.last_refreshed = now_clock();
+    app.refreshing = false;
+}
+
 fn dashboard(config_path: PathBuf) -> Result<()> {
-    let report = read_cpa_config(&config_path)
-        .ok()
-        .and_then(|config| collect_usage(&config, None, 15_000).ok());
-    let status = if report.is_some() {
-        "Live quota loaded".to_string()
-    } else {
-        "Not configured or sidecar unavailable. Press s to connect providers.".to_string()
-    };
-    let mut app = App::new(report, status);
+    let mut app = App::new(None, "Loading live quota…".to_string());
+    app.refreshing = true;
+    let (sender, receiver) = mpsc::channel();
 
     enable_raw_mode()?;
     let mut stdout = io::stdout();
-    execute!(stdout, EnterAlternateScreen)?;
+    execute!(stdout, EnterAlternateScreen, EnableMouseCapture)?;
     let backend = CrosstermBackend::new(stdout);
     let mut terminal = Terminal::new(backend)?;
-    let result = run_dashboard(&mut terminal, &mut app, &config_path);
+    start_usage_load(config_path.clone(), sender.clone());
+    let result = run_dashboard(&mut terminal, &mut app, &config_path, &receiver, &sender);
     disable_raw_mode()?;
-    execute!(terminal.backend_mut(), LeaveAlternateScreen)?;
+    execute!(
+        terminal.backend_mut(),
+        DisableMouseCapture,
+        LeaveAlternateScreen
+    )?;
     terminal.show_cursor()?;
     result
 }
 
-/// Runs the setup/OAuth flow to add or reconnect an account, then reloads quota.
-fn run_add_account(terminal: &mut AppTerminal, app: &mut App, config_path: &Path) -> Result<()> {
+/// Runs setup/OAuth, makes the dashboard return explicit, then refreshes quota.
+fn run_add_account(
+    terminal: &mut AppTerminal,
+    app: &mut App,
+    config_path: &Path,
+    sender: &mpsc::Sender<UsageLoadResult>,
+) -> Result<()> {
     match setup_tui(terminal, config_path, None) {
         Ok(Some(message)) => {
+            show_dashboard_return_countdown(terminal, &message)?;
             app.status = message;
-            let report = read_cpa_config(config_path)
-                .ok()
-                .and_then(|config| collect_usage(&config, None, 15_000).ok());
-            app.set_report(report);
-            app.last_refreshed = now_clock();
             app.flash = true;
             app.refresh_failed = false;
+            refresh_dashboard(app, config_path, sender);
         }
         Ok(None) => app.status = "Setup cancelled".to_string(),
         Err(error) => {
@@ -3244,83 +3587,93 @@ fn run_add_account(terminal: &mut AppTerminal, app: &mut App, config_path: &Path
     Ok(())
 }
 
-fn run_dashboard(terminal: &mut AppTerminal, app: &mut App, config_path: &Path) -> Result<()> {
+fn refresh_dashboard(app: &mut App, config_path: &Path, sender: &mpsc::Sender<UsageLoadResult>) {
+    if app.refreshing {
+        return;
+    }
+    app.refreshing = true;
+    app.refresh_failed = false;
+    app.status = "Loading live quota…".to_string();
+    start_usage_load(config_path.to_path_buf(), sender.clone());
+}
+
+fn run_dashboard(
+    terminal: &mut AppTerminal,
+    app: &mut App,
+    config_path: &Path,
+    receiver: &mpsc::Receiver<UsageLoadResult>,
+    sender: &mpsc::Sender<UsageLoadResult>,
+) -> Result<()> {
     loop {
+        while let Ok(result) = receiver.try_recv() {
+            apply_usage_load(app, result);
+        }
         terminal.draw(|frame| draw_dashboard(frame, app))?;
-        let area = terminal.size()?;
+        let size = terminal.size()?;
+        let area = Rect::new(0, 0, size.width, size.height);
         let short = area.height <= 18;
         let mode = layout_mode(area.width);
-        let Event::Key(key) = event::read()? else {
-            continue;
-        };
-        if key.kind != KeyEventKind::Press {
-            continue;
-        }
-        if app.help {
-            if matches!(
-                key.code,
-                KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('?')
-            ) {
-                app.help = false;
+        if !event::poll(Duration::from_millis(100))? {
+            if app.refreshing {
+                app.loading_frame = app.loading_frame.wrapping_add(1);
             }
             continue;
         }
-        match key.code {
-            KeyCode::Char('q') => break,
-            KeyCode::Char('?') => app.help = true,
-            KeyCode::Char('r') => {
-                app.refreshing = true;
-                terminal.draw(|frame| draw_dashboard(frame, app))?;
-                match read_cpa_config(config_path)
-                    .and_then(|config| collect_usage(&config, None, 15_000))
-                {
-                    Ok(value) => {
-                        app.set_report(Some(value));
-                        app.status = "Live quota refreshed".to_string();
-                        app.refresh_failed = false;
+        match event::read()? {
+            Event::Mouse(mouse) => match handle_dashboard_mouse(app, mouse, area) {
+                DashboardMouseAction::None => {}
+                DashboardMouseAction::Refresh => refresh_dashboard(app, config_path, sender),
+                DashboardMouseAction::Setup => run_add_account(terminal, app, config_path, sender)?,
+                DashboardMouseAction::Quit => break,
+            },
+            Event::Key(key) => {
+                if key.kind != KeyEventKind::Press {
+                    continue;
+                }
+                if app.help {
+                    if matches!(
+                        key.code,
+                        KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('?')
+                    ) {
+                        app.help = false;
                     }
-                    Err(error) => {
-                        app.status = error.to_string();
-                        app.refresh_failed = true;
+                    continue;
+                }
+                match key.code {
+                    KeyCode::Char('q') => break,
+                    KeyCode::Char('?') => app.help = true,
+                    KeyCode::Char('r') => refresh_dashboard(app, config_path, sender),
+                    KeyCode::Char('n') | KeyCode::Char('+') => {
+                        run_add_account(terminal, app, config_path, sender)?
                     }
+                    KeyCode::Down => {
+                        if short {
+                            app.scroll = app.scroll.saturating_add(1);
+                        } else {
+                            app.move_selection(1);
+                        }
+                    }
+                    KeyCode::Up => {
+                        if short {
+                            app.scroll = app.scroll.saturating_sub(1);
+                        } else {
+                            app.move_selection(-1);
+                        }
+                    }
+                    KeyCode::PageDown => app.scroll = app.scroll.saturating_add(5),
+                    KeyCode::PageUp => app.scroll = app.scroll.saturating_sub(5),
+                    KeyCode::Tab => app.cycle_focus(1, mode, short),
+                    KeyCode::BackTab => app.cycle_focus(-1, mode, short),
+                    KeyCode::Enter => {
+                        if app.selected_entry().map(|entry| entry.health) == Some(Health::Error) {
+                            app.details = !app.details;
+                        }
+                    }
+                    KeyCode::Esc => {
+                        app.flash = false;
+                    }
+                    _ => {}
                 }
-                app.last_refreshed = now_clock();
-                app.refreshing = false;
-            }
-            KeyCode::Char('a') => app.focus = Focus::Rail,
-            KeyCode::Char('s') | KeyCode::Char('n') | KeyCode::Char('+') => {
-                run_add_account(terminal, app, config_path)?
-            }
-            KeyCode::Char('d') => {
-                if app.selected_entry().map(|entry| entry.health) == Some(Health::Error) {
-                    app.details = !app.details;
-                }
-            }
-            KeyCode::Down => {
-                if short {
-                    app.scroll = app.scroll.saturating_add(1);
-                } else {
-                    app.move_selection(1);
-                }
-            }
-            KeyCode::Up => {
-                if short {
-                    app.scroll = app.scroll.saturating_sub(1);
-                } else {
-                    app.move_selection(-1);
-                }
-            }
-            KeyCode::PageDown => app.scroll = app.scroll.saturating_add(5),
-            KeyCode::PageUp => app.scroll = app.scroll.saturating_sub(5),
-            KeyCode::Tab => app.cycle_focus(1, mode, short),
-            KeyCode::BackTab => app.cycle_focus(-1, mode, short),
-            KeyCode::Enter => {
-                if app.selected_entry().map(|entry| entry.health) == Some(Health::Error) {
-                    app.details = !app.details;
-                }
-            }
-            KeyCode::Esc => {
-                app.flash = false;
             }
             _ => {}
         }
@@ -3350,9 +3703,9 @@ fn parse_providers(value: &str) -> Result<Vec<String>> {
     if providers.is_empty()
         || providers
             .iter()
-            .any(|provider| !matches!(provider.as_str(), "codex" | "antigravity"))
+            .any(|provider| !matches!(provider.as_str(), "claude" | "codex" | "antigravity"))
     {
-        bail!("--providers supports codex or antigravity");
+        bail!("--providers supports claude, codex, or antigravity");
     }
     Ok(providers)
 }
@@ -3461,6 +3814,7 @@ fn main() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crossterm::event::KeyModifiers;
     use ratatui::backend::TestBackend;
 
     #[test]
@@ -3479,41 +3833,57 @@ mod tests {
     }
 
     #[test]
-    fn selects_current_antigravity_models_and_efforts() {
-        let usage = json!({"models":{"gemini-3.6-flash":{"quotaInfo":{"remainingFraction":0.8}},"gemini-3.5-flash":{"quotaInfo":{"remainingFraction":0.7}},"gemini-3.1-pro":{"quotaInfo":{"remainingFraction":0.6}},"gemini-2.5-flash":{"quotaInfo":{"remainingFraction":0.5}},"claude-opus":{"quotaInfo":{"remainingFraction":0.4}}}});
-        let catalog = json!({"models":[
-          {"id":"gemini-3.6-flash","display_name":"Gemini 3.6 Flash","thinking":{"levels":["low","medium","high"]}},
-          {"id":"gemini-3.5-flash","display_name":"Gemini 3.5 Flash","thinking":{"levels":["low","medium","high"]}},
-          {"id":"gemini-3.1-pro","display_name":"Gemini 3.1 Pro","thinking":{"levels":["low","medium","high"]}},
-          {"id":"gemini-2.5-flash","display_name":"Gemini 2.5 Flash"},
-          {"id":"claude-opus","display_name":"Claude Opus 4.6"}
-        ]});
-        let windows = parse_antigravity_usage(&usage, &catalog);
-        let labels: Vec<_> = windows.iter().map(|window| window.label.as_str()).collect();
-        assert!(labels.contains(&"Gemini 3.6 Flash"));
-        assert!(labels.contains(&"Gemini 3.5 Flash"));
-        assert!(labels.contains(&"Gemini 3.1 Pro"));
-        assert!(!labels.contains(&"Gemini 2.5 Flash"));
+    fn parses_claude_rolling_and_model_windows() {
+        let windows = parse_claude_usage(&json!({
+            "five_hour": {"utilization": 14, "resets_at": "2026-07-23T12:00:00Z"},
+            "seven_day": {"utilization": 41, "resets_at": "2026-07-29T12:00:00Z"},
+            "seven_day_opus": null,
+            "seven_day_sonnet": {"utilization": 8, "resets_at": "2026-07-29T12:00:00Z"}
+        }));
         assert_eq!(
             windows
                 .iter()
-                .find(|window| window.label == "Gemini 3.6 Flash")
-                .unwrap()
-                .efforts
-                .as_ref()
-                .unwrap(),
-            &vec!["low", "medium", "high"]
+                .map(|window| window.key.as_str())
+                .collect::<Vec<_>>(),
+            ["5h", "7d", "7d-sonnet"]
         );
-        let flash = windows
-            .iter()
-            .find(|window| window.label == "Gemini 3.6 Flash")
-            .unwrap();
-        assert_eq!(flash.percent_used, None);
-        assert_eq!(flash.remaining_percent, Some(80.0));
+        assert_eq!(windows[0].percent_used, Some(14.0));
+        assert_eq!(windows[1].remaining_percent, Some(59.0));
+    }
+
+    #[test]
+    fn parses_antigravity_native_quota_groups() {
+        let windows = parse_antigravity_usage(&json!({
+            "groups": [
+                {
+                    "displayName": "Gemini Models",
+                    "description": "Models within this group: Gemini Flash, Gemini Pro",
+                    "buckets": [
+                        {"bucketId": "gemini-weekly", "displayName": "Weekly Limit", "remainingFraction": 0.9808, "resetTime": "2026-07-28T10:00:00Z"},
+                        {"bucketId": "gemini-5h", "displayName": "Five Hour Limit", "remainingFraction": 0.959, "resetTime": "2026-07-23T14:30:00Z"}
+                    ]
+                },
+                {
+                    "displayName": "Claude and GPT models",
+                    "buckets": [
+                        {"bucketId": "3p-weekly", "displayName": "Weekly Limit", "remainingFraction": 0, "resetTime": "2026-07-28T10:00:00Z"},
+                        {"bucketId": "3p-5h", "displayName": "Five Hour Limit", "disabled": true, "remainingFraction": 1}
+                    ]
+                }
+            ]
+        }));
+        assert_eq!(windows.len(), 3);
+        assert_eq!(windows[0].group.as_deref(), Some("Gemini Models"));
         assert_eq!(
-            format_usage(None, Some(100.0)),
-            "provider reports 100% remaining"
+            windows[0].group_description.as_deref(),
+            Some("Models within this group: Gemini Flash, Gemini Pro")
         );
+        assert_eq!(windows[0].key, "Gemini Models:gemini-weekly");
+        assert_eq!(windows[0].remaining_percent, Some(98.08));
+        assert!((windows[0].percent_used.unwrap() - 1.92).abs() < 0.000_001);
+        assert_eq!(windows[1].label, "Five Hour Limit");
+        assert_eq!(windows[2].group.as_deref(), Some("Claude and GPT models"));
+        assert_eq!(windows[2].percent_used, Some(100.0));
     }
 
     #[test]
@@ -3599,7 +3969,7 @@ mod tests {
         assert!(output.contains("QOTA"));
         assert!(output.contains("Codex"));
         assert!(output.contains("Refresh"));
-        assert!(output.contains("Setup"));
+        assert!(output.contains("Add account"));
         assert!(!output.contains("Open OpenAI Platform"));
     }
 
@@ -3622,6 +3992,25 @@ mod tests {
     }
 
     #[test]
+    fn dashboard_shows_loading_before_usage_arrives() {
+        let backend = TestBackend::new(120, 30);
+        let mut terminal = Terminal::new(backend).unwrap();
+        let mut app = App::new(None, "Loading live quota…".into());
+        app.refreshing = true;
+        terminal.draw(|frame| draw_dashboard(frame, &app)).unwrap();
+        let output = terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect::<String>();
+        assert!(output.contains("loading"));
+        assert!(output.contains("Loading live quota"));
+        assert!(output.contains("Loading accounts"));
+    }
+
+    #[test]
     fn remaining_fraction_never_renders_used_or_gauge() {
         let backend = TestBackend::new(120, 30);
         let mut terminal = Terminal::new(backend).unwrap();
@@ -3637,6 +4026,7 @@ mod tests {
                     key: "gemini-3.6-flash".into(),
                     label: "Gemini 3.6 Flash".into(),
                     group: Some("Gemini".into()),
+                    group_description: None,
                     efforts: Some(vec!["low".into(), "high".into()]),
                     percent_used: None,
                     remaining_percent: Some(80.0),
@@ -3682,5 +4072,181 @@ mod tests {
         assert!(output.contains("Approve provider account"));
         assert!(output.contains("••••"));
         assert!(!output.contains("1234"));
+    }
+
+    #[test]
+    fn completion_screen_explains_dashboard_return_countdown() {
+        let backend = TestBackend::new(100, 30);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal
+            .draw(|frame| draw_dashboard_return_tui(frame, "Qota is ready.", 5))
+            .unwrap();
+        let output = terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect::<String>();
+        assert!(output.contains("PROVIDERS CONNECTED"));
+        assert!(output.contains("Returning to dashboard in 5s"));
+        assert!(output.contains("Live quota will load there"));
+        assert_eq!(countdown_seconds(Instant::now()), 0);
+    }
+
+    #[test]
+    fn multi_window_cards_stay_compact() {
+        let cards = quota_card_rects(Rect::new(0, 0, 100, 20), 2);
+        assert_eq!(cards.len(), 2);
+        assert!(cards.iter().all(|card| card.height == 7));
+    }
+
+    #[test]
+    fn footer_keeps_only_core_dashboard_shortcuts() {
+        let app = App::new(None, "loaded".into());
+        let hints = footer_hints(&app, 120);
+        assert!(hints.contains(&("r", "Refresh")));
+        assert!(hints.contains(&("\u{2191}\u{2193}", "Select")));
+        assert!(hints.contains(&("Tab", "Panel")));
+        assert!(hints.contains(&("?", "Help")));
+        assert!(hints.contains(&("q", "Quit")));
+        assert!(
+            !hints
+                .iter()
+                .any(|(_, label)| *label == "Accounts" || *label == "Setup" || *label == "Details")
+        );
+    }
+
+    #[test]
+    fn setup_picker_is_vertical_and_accepts_both_arrow_directions() {
+        let mut selection = SetupSelection::default();
+        selection.move_cursor(true);
+        assert_eq!(selection.cursor, 1);
+        selection.move_cursor(true);
+        assert_eq!(selection.cursor, 2);
+        selection.move_cursor(false);
+        assert_eq!(selection.cursor, 1);
+        selection.move_cursor(false);
+        assert_eq!(selection.cursor, 0);
+
+        let backend = TestBackend::new(100, 30);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal
+            .draw(|frame| draw_setup_select(frame, &selection))
+            .unwrap();
+        let output = terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect::<String>();
+        assert!(output.contains("▶▶"));
+        assert!(!output.contains("SELECTED"));
+        assert!(output.contains("[ ]"));
+        assert!(output.contains("Claude"));
+        assert!(output.contains("Select with arrow keys"));
+    }
+
+    #[test]
+    fn mouse_click_toggles_setup_provider() {
+        let area = Rect::new(0, 0, 100, 30);
+        let mut selection = SetupSelection::default();
+        assert!(selection.providers().is_empty());
+        handle_setup_mouse(
+            &mut selection,
+            MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: 5,
+                row: 10,
+                modifiers: KeyModifiers::NONE,
+            },
+            area,
+        );
+        assert_eq!(selection.cursor, 1);
+        assert!(selection.codex);
+    }
+
+    #[test]
+    fn mouse_selects_dashboard_rail_and_footer_action() {
+        let mut app = App::new(None, "loaded".into());
+        app.entries = vec![
+            NavEntry {
+                provider: "codex".into(),
+                email: "one@example.com".into(),
+                health: Health::Live,
+                snapshot: None,
+                error: None,
+            },
+            NavEntry {
+                provider: "claude".into(),
+                email: "two@example.com".into(),
+                health: Health::Live,
+                snapshot: None,
+                error: None,
+            },
+        ];
+        let area = Rect::new(0, 0, 120, 30);
+        let click = MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: 5,
+            row: 7,
+            modifiers: KeyModifiers::NONE,
+        };
+        assert_eq!(
+            handle_dashboard_mouse(&mut app, click, area),
+            DashboardMouseAction::None
+        );
+        assert_eq!(app.selected, 1);
+
+        assert_eq!(
+            footer_action_at(&app, Rect::new(0, 28, 120, 2), 1, 29),
+            DashboardMouseAction::Refresh
+        );
+    }
+
+    #[test]
+    fn mouse_clicks_provider_heading_and_add_account_in_rail() {
+        let mut app = App::new(None, "loaded".into());
+        app.entries = vec![
+            NavEntry {
+                provider: "antigravity".into(),
+                email: "ag@example.com".into(),
+                health: Health::Live,
+                snapshot: None,
+                error: None,
+            },
+            NavEntry {
+                provider: "codex".into(),
+                email: "codex@example.com".into(),
+                health: Health::Live,
+                snapshot: None,
+                error: None,
+            },
+        ];
+        let area = Rect::new(0, 0, 120, 30);
+
+        let codex_heading = MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: 5,
+            row: 6,
+            modifiers: KeyModifiers::NONE,
+        };
+        assert_eq!(
+            handle_dashboard_mouse(&mut app, codex_heading, area),
+            DashboardMouseAction::None
+        );
+        assert_eq!(app.selected, 1);
+
+        let add_account = MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: 5,
+            row: 26,
+            modifiers: KeyModifiers::NONE,
+        };
+        assert_eq!(
+            handle_dashboard_mouse(&mut app, add_account, area),
+            DashboardMouseAction::Setup
+        );
     }
 }
