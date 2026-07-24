@@ -61,6 +61,11 @@ type AppTerminal = Terminal<CrosstermBackend<io::Stdout>>;
     about = "Local AI quota dashboard powered by CLIProxyAPI"
 )]
 struct Cli {
+    #[arg(long)]
+    config: Option<PathBuf>,
+    /// TUI auto-refresh interval in seconds (default: 60)
+    #[arg(long)]
+    refresh_interval: Option<u64>,
     #[command(subcommand)]
     command: Option<Commands>,
 }
@@ -131,6 +136,13 @@ struct StoredConfig {
     management_key: String,
     cpa_binary: Option<String>,
     cpa_config_path: Option<String>,
+    #[serde(
+        default,
+        alias = "refresh_interval",
+        alias = "refreshIntervalSeconds",
+        alias = "refresh_interval_seconds"
+    )]
+    refresh_interval: Option<u64>,
 }
 
 #[derive(Debug, Clone)]
@@ -139,6 +151,7 @@ struct CpaConfig {
     management_key: String,
     binary: Option<PathBuf>,
     cpa_config_path: Option<PathBuf>,
+    refresh_interval: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -287,6 +300,7 @@ fn read_cpa_config(path: &Path) -> Result<CpaConfig> {
         management_key: stored.management_key,
         binary: stored.cpa_binary.map(PathBuf::from),
         cpa_config_path: stored.cpa_config_path.map(PathBuf::from),
+        refresh_interval: stored.refresh_interval.unwrap_or(60),
     })
 }
 
@@ -1171,11 +1185,13 @@ fn write_cpa_files(path: &Path, existing: Option<&CpaConfig>, binary: &Path) -> 
         auth.display()
     );
     write_secure(&cpa_path, yaml.as_bytes())?;
+    let refresh_interval = existing.map(|c| c.refresh_interval).unwrap_or(60);
     let stored = StoredConfig {
         cpa_url: Some(DEFAULT_CPA_URL.to_string()),
         management_key: key.clone(),
         cpa_binary: Some(binary.display().to_string()),
         cpa_config_path: Some(cpa_path.display().to_string()),
+        refresh_interval: Some(refresh_interval),
     };
     write_secure(
         path,
@@ -1186,6 +1202,7 @@ fn write_cpa_files(path: &Path, existing: Option<&CpaConfig>, binary: &Path) -> 
         management_key: key,
         binary: Some(binary.to_path_buf()),
         cpa_config_path: Some(cpa_path),
+        refresh_interval,
     })
 }
 
@@ -3541,7 +3558,7 @@ fn apply_usage_load(app: &mut App, result: UsageLoadResult) {
     app.refreshing = false;
 }
 
-fn dashboard(config_path: PathBuf) -> Result<()> {
+fn dashboard(config_path: PathBuf, override_interval: Option<u64>) -> Result<()> {
     let mut app = App::new(None, "Loading live quota…".to_string());
     app.refreshing = true;
     let (sender, receiver) = mpsc::channel();
@@ -3552,7 +3569,14 @@ fn dashboard(config_path: PathBuf) -> Result<()> {
     let backend = CrosstermBackend::new(stdout);
     let mut terminal = Terminal::new(backend)?;
     start_usage_load(config_path.clone(), sender.clone());
-    let result = run_dashboard(&mut terminal, &mut app, &config_path, &receiver, &sender);
+    let result = run_dashboard(
+        &mut terminal,
+        &mut app,
+        &config_path,
+        &receiver,
+        &sender,
+        override_interval,
+    );
     disable_raw_mode()?;
     execute!(
         terminal.backend_mut(),
@@ -3603,7 +3627,19 @@ fn run_dashboard(
     config_path: &Path,
     receiver: &mpsc::Receiver<UsageLoadResult>,
     sender: &mpsc::Sender<UsageLoadResult>,
+    override_interval: Option<u64>,
 ) -> Result<()> {
+    let get_refresh_interval = || -> u64 {
+        if let Some(val) = override_interval {
+            val
+        } else if let Ok(config) = read_cpa_config(config_path) {
+            config.refresh_interval
+        } else {
+            60
+        }
+    };
+
+    let mut last_refresh_trigger = Instant::now();
     loop {
         while let Ok(result) = receiver.try_recv() {
             apply_usage_load(app, result);
@@ -3613,6 +3649,13 @@ fn run_dashboard(
         let area = Rect::new(0, 0, size.width, size.height);
         let short = area.height <= 18;
         let mode = layout_mode(area.width);
+
+        let interval = get_refresh_interval();
+        if interval > 0 && last_refresh_trigger.elapsed() >= Duration::from_secs(interval) {
+            last_refresh_trigger = Instant::now();
+            refresh_dashboard(app, config_path, sender);
+        }
+
         if !event::poll(Duration::from_millis(100))? {
             if app.refreshing {
                 app.loading_frame = app.loading_frame.wrapping_add(1);
@@ -3622,7 +3665,10 @@ fn run_dashboard(
         match event::read()? {
             Event::Mouse(mouse) => match handle_dashboard_mouse(app, mouse, area) {
                 DashboardMouseAction::None => {}
-                DashboardMouseAction::Refresh => refresh_dashboard(app, config_path, sender),
+                DashboardMouseAction::Refresh => {
+                    last_refresh_trigger = Instant::now();
+                    refresh_dashboard(app, config_path, sender);
+                }
                 DashboardMouseAction::Setup => run_add_account(terminal, app, config_path, sender)?,
                 DashboardMouseAction::Quit => break,
             },
@@ -3642,7 +3688,10 @@ fn run_dashboard(
                 match key.code {
                     KeyCode::Char('q') => break,
                     KeyCode::Char('?') => app.help = true,
-                    KeyCode::Char('r') => refresh_dashboard(app, config_path, sender),
+                    KeyCode::Char('r') => {
+                        last_refresh_trigger = Instant::now();
+                        refresh_dashboard(app, config_path, sender);
+                    }
                     KeyCode::Char('n') | KeyCode::Char('+') => {
                         run_add_account(terminal, app, config_path, sender)?
                     }
@@ -3757,7 +3806,9 @@ fn run_background_poll(args: &Commands) -> Result<()> {
 fn main() -> Result<()> {
     let cli = Cli::parse();
     match cli.command {
-        None if io::stdout().is_terminal() => dashboard(config_path(None)?),
+        None if io::stdout().is_terminal() => {
+            dashboard(config_path(cli.config)?, cli.refresh_interval)
+        }
         None => {
             let report = collect_usage(&read_cpa_config(&config_path(None)?)?, None, 15_000)?;
             print!("{}", human_report(&report));
@@ -4249,4 +4300,29 @@ mod tests {
             DashboardMouseAction::Setup
         );
     }
+
+    #[test]
+    fn reads_custom_and_default_refresh_interval() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let default_config_path = temp_dir.path().join("cpa_default.json");
+        let custom_config_path = temp_dir.path().join("cpa_custom.json");
+
+        let default_stored = json!({
+            "managementKey": "secret123"
+        });
+        fs::write(&default_config_path, serde_json::to_vec(&default_stored).unwrap()).unwrap();
+
+        let custom_stored = json!({
+            "managementKey": "secret123",
+            "refreshInterval": 30
+        });
+        fs::write(&custom_config_path, serde_json::to_vec(&custom_stored).unwrap()).unwrap();
+
+        let default_cpa = read_cpa_config(&default_config_path).unwrap();
+        assert_eq!(default_cpa.refresh_interval, 60);
+
+        let custom_cpa = read_cpa_config(&custom_config_path).unwrap();
+        assert_eq!(custom_cpa.refresh_interval, 30);
+    }
 }
+
