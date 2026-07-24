@@ -1,11 +1,11 @@
 {
-  "0": "Community 0",
-  "1": "Community 1",
-  "2": "Community 2",
-  "3": "Community 3",
-  "4": "Community 4",
-  "5": "Community 5",
-  "6": "Community 6",
-  "7": "Community 7",
-  "8": "Community 8"
+  "0": "Login and File IO",
+  "1": "Terminal Dashboard UI",
+  "2": "Provider Quota Models",
+  "3": "Dashboard Layout",
+  "4": "Usage API Client",
+  "5": "Project Overview Docs",
+  "6": "Routing Spec",
+  "7": "Provider Setup Picker",
+  "8": "Router Script"
 }
