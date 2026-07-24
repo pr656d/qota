@@ -9,7 +9,9 @@ coverage/
 .remember/
 
 # Tooling and agent scratch (internal, not shipped)
-graphify-out/
+graphify-out/cost.json
+graphify-out/manifest.json
+graphify-out/cache/
 .tools/
 .crew-prompt.txt
 .claude/settings.local.json
