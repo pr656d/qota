@@ -12,53 +12,74 @@ No provider CLI, no API key, no Node.js. Just OAuth and a local sidecar.
 <img alt="TUI: Ratatui" src="https://img.shields.io/badge/TUI-Ratatui-1abc9c">
 <img alt="Platforms" src="https://img.shields.io/badge/macOS%20%7C%20Linux%20%7C%20Windows-lightgrey">
 
-<img src="docs/dashboard.png" alt="qota dashboard: accounts rail, provider quota groups with usage bars, and a live status panel" width="100%">
+<img src="docs/dashboard.png" alt="QOTA dashboard: accounts rail, provider quota groups with usage bars, and a live status panel" width="100%">
 
 </div>
 
 ---
 
-## Why qota
+## Why QOTA
 
-You have a Claude subscription, a ChatGPT subscription, two Antigravity accounts, and a
-teammate's spare seat. Every one of them has a different rolling window, a different reset
-clock, and a status page buried in a different web app.
+Provider quota windows reset at different times. QOTA puts current headroom, reset times,
+and account errors in one local terminal dashboard.
 
-qota answers the questions you actually ask before you start work:
-
-| Question | qota answers it with |
+| Question | QOTA answers it with |
 |---|---|
-| *Which account still has headroom right now?* | Accounts rail, sorted by provider, live dot per account |
-| *Am I about to burn my weekly limit?* | `HEALTHY` / `CRITICAL` states with used vs. remaining bars |
-| *When do I get my quota back?* | Local reset times — `Resets Wed, 6:45 AM`, not a UTC timestamp |
-| *Did an account silently break?* | `ATTENTION` panel — failed accounts surface, healthy ones stay visible |
-| *Can a script decide this for me?* | `qota list --json`, `qota poll` — stable versioned report |
+| Which account has headroom now? | Accounts rail, grouped by provider, live status per account |
+| Am I close to a limit? | `HEALTHY` and `CRITICAL` states, used and remaining bars |
+| When does quota return? | Local reset times, not raw UTC timestamps |
+| Did an account fail? | `ATTENTION` panel while healthy accounts remain visible |
+| Can automation use this? | `qota list --json` and `qota poll` versioned reports |
 
-### Where it fits
+Use QOTA before a long session, while managing several accounts, or as a quota input for an
+orchestrator. `qota poll --interval 60 --background` keeps `~/.podium/usage.json` current.
 
-- **Before a long session** — check the 5-hour and weekly windows so you don't stall halfway through.
-- **Multi-account juggling** — two Antigravity accounts, two Claude accounts, one Codex, all in one rail.
-- **Dispatch routing** — feed `usage.json` to an orchestrator so work goes to whichever account is not exhausted.
-- **Status bars and cron** — `qota poll --interval 60 --background` keeps `~/.podium/usage.json` fresh for anything that reads it.
-- **Shared machines** — see per-account state without logging into three provider dashboards.
+## Install
 
----
+Choose one supported installation method.
 
-## The dashboard
+### Cargo
 
-Run `qota` with no arguments. That's the whole interface.
+Requires stable Rust and Cargo.
 
-**Left rail — accounts.** Grouped by provider, each with a live/partial/error dot.
-`+ Add account` sits at the bottom and takes you straight into OAuth.
+```sh
+cargo install qota
+```
 
-**Center — quota groups.** Provider-defined groups, rendered as the provider reports them:
-Gemini Models, Claude and GPT models, and each window inside them with used %, remaining %,
-a usage bar, and the local reset time.
+### Homebrew
 
-**Right — status.** Live account count per provider, plus an `ATTENTION` list that stays at
-`0` until something actually needs you. `Last refreshed` sits under it.
+```sh
+brew install pr656d/tap/qota
+```
 
-### Keys
+### GitHub release binary
+
+Download the archive for your platform from
+[GitHub Releases](https://github.com/pr656d/qota/releases), extract it, then place `qota` on
+your `PATH`. Verify the archive checksum published with that release before using it.
+
+## First use
+
+```sh
+qota setup
+qota
+```
+
+`qota setup` opens a provider picker. Choose Claude, Codex, Antigravity, or any combination,
+then complete OAuth in the browser. QOTA downloads and verifies its local CLIProxyAPI sidecar
+during setup.
+
+You need an interactive terminal, browser access for OAuth, internet access for provider calls,
+and at least one supported provider account. You do not need Node.js, a provider CLI, or an API
+key.
+
+## Dashboard
+
+Run `qota` with no arguments.
+
+- **Accounts rail**: provider-grouped accounts with live, partial, or error status.
+- **Quota groups**: provider-reported windows, usage bars, remaining percentage, local reset time.
+- **Status**: provider account counts, `ATTENTION` items, last refresh time.
 
 ```text
 r          Refresh live quotas
@@ -70,90 +91,16 @@ PgUp/PgDn  Scroll
 q          Quit
 ```
 
-Mouse works in interactive terminals: click an account in the rail or a provider tab to
-select it, click footer actions for refresh / setup / help / quit, wheel to move selection
-or scroll compact layouts. The layout adapts down to short and narrow terminals.
-
----
-
-## Install
-
-### Recommended public install
-
-The intended public path is a signed, prebuilt native binary from GitHub Releases, then:
-
-```sh
-qota setup
-qota
-```
-
-Release binaries, Homebrew distribution, and package-manager metadata are **not published
-yet**. Until then, use the source-build path below. Rust projects such as
-[bat](https://github.com/sharkdp/bat#installation) follow this same shape: prebuilt binaries
-for users, Cargo source installation as a fallback.
-
-### Source build, available now
-
-Source builds require stable Rust and Cargo. Check first:
-
-```sh
-cargo --version
-```
-
-If `cargo` is missing on macOS or Linux, install Rust with
-[rustup](https://rust-lang.org/tools/install/), then load Cargo into this shell:
-
-```sh
-curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
-source "$HOME/.cargo/env"
-```
-
-From this checkout:
-
-```sh
-cargo build --release
-./target/release/qota setup
-```
-
-`setup` opens a full-screen provider picker. Select Claude, Codex, Antigravity, or any
-combination, then press Enter. Only then does qota start provider OAuth in the browser.
-
-After OAuth succeeds:
-
-```sh
-./target/release/qota
-```
-
-To install this source build into Cargo's bin directory:
-
-```sh
-cargo install --path . --locked
-qota setup
-qota
-```
-
-Cargo installs the binary to its configured bin directory, commonly `~/.cargo/bin`. Add that
-directory to `PATH` if `qota` is not found.
-
-### What you need
-
-- a qota binary (release asset, or a source build as above);
-- an interactive terminal for the dashboard and setup;
-- internet access plus a browser for provider OAuth and the first-run sidecar download;
-- a Claude, Codex, and/or Antigravity account.
-
-You do **not** need Node.js, a provider CLI, an API key, or (with a release binary) Rust and
-Cargo. qota downloads and verifies its local sidecar during setup.
-
----
+Mouse support includes account and provider selection, footer actions, and compact-layout
+scrolling.
 
 ## Commands
 
 Interactive:
 
 ```sh
-qota            # dashboard
-qota setup      # provider picker, then OAuth
+qota
+qota setup
 ```
 
 Automation:
@@ -172,7 +119,7 @@ qota poll --interval 60 --background
 `list --json` writes one versioned report to stdout. `poll` atomically writes the same report
 to `~/.podium/usage.json`.
 
-For scripts, choose OAuth providers explicitly instead of opening the picker:
+For scripts, select OAuth providers without opening the picker:
 
 ```sh
 qota setup --providers claude
@@ -183,62 +130,49 @@ qota setup --providers claude,codex,antigravity
 
 Set `QOTA_CPA_BIN` to an existing CLIProxyAPI executable to skip its download.
 
----
-
 ## How it works
 
-qota does not shell out to provider CLIs and does not want your API keys. It talks to a local
-[**CLIProxyAPI**](https://github.com/router-for-me/CLIProxyAPI) sidecar, which holds the
-account OAuth credentials and exposes each provider's own usage endpoint. qota reads those
-endpoints, normalizes the result into one report shape, and renders it.
+QOTA does not shell out to provider CLIs or request API keys. It uses a local
+[CLIProxyAPI](https://github.com/router-for-me/CLIProxyAPI) sidecar, which holds OAuth
+credentials and exposes each provider's usage endpoint. QOTA normalizes those responses into
+one report shape and renders them locally.
 
 ```text
-provider OAuth  ─▶  CLIProxyAPI (local sidecar)  ─▶  qota  ─▶  TUI  +  usage.json
+provider OAuth  ─▶  CLIProxyAPI (local sidecar)  ─▶  QOTA  ─▶  TUI + usage.json
 ```
 
-During setup qota downloads CLIProxyAPI, shows transfer progress, verifies the published
+During setup QOTA downloads CLIProxyAPI, shows transfer progress, verifies its published
 SHA-256 checksum, then extracts it. Rerunning setup preserves the local management key and
-supports add / re-auth flows.
+supports account add and re-authentication flows.
 
-OAuth pages are owned by each provider, so their appearance differs. qota controls provider
-selection and confirmation before opening a browser; it does not imitate provider login
-pages. During OAuth, qota stays in the TUI, shows safe provider status, and accepts masked
-typed replies for any CLIProxyAPI prompt.
-
----
+OAuth pages belong to providers. QOTA confirms provider selection before opening a browser,
+keeps the TUI active during OAuth, shows safe provider status, and masks typed sidecar replies.
 
 ## Providers
 
 ### Claude
 
-Subscription usage for the selected local OAuth account: the rolling 5-hour and 7-day
-windows, plus model-specific weekly windows when the provider supplies them.
+Subscription usage for the selected local OAuth account: rolling 5-hour and 7-day windows,
+plus model-specific weekly windows when supplied.
 
 ### Codex
 
-ChatGPT WHAM usage through the selected local OAuth account. Every rolling window the
-provider returns is rendered, including 5-hour and 7-day windows when supplied.
+ChatGPT WHAM usage for the selected local OAuth account. Every returned rolling window is
+rendered, including 5-hour and 7-day windows when supplied.
 
 ### Antigravity
 
-Antigravity's native quota summary — provider-defined shared pools: Gemini weekly and
-five-hour limits, plus Claude/GPT weekly limits. Disabled buckets, such as a Claude/GPT
-five-hour limit that does not apply while weekly quota is exhausted, are omitted.
+Antigravity quota summary: provider-defined shared pools for Gemini, Claude, and GPT models.
+Disabled buckets are omitted. QOTA renders the group and window Antigravity returns; remaining
+percentage and reset time come from that summary.
 
-qota shows the group and window returned by Antigravity, not copied per-model values from
-model discovery. Remaining percentage and reset time come from this summary; used percentage
-is its direct complement.
-
-Values reflect the CLIProxyAPI OAuth account and project qota is authenticated to. If a number
-differs from Antigravity's own `/usage` panel, confirm both point at the same account and Code
-Assist project.
-
----
+If an Antigravity value differs from its `/usage` panel, confirm both use the same account and
+Code Assist project.
 
 ## JSON report
 
 Every account fails independently. Invalid credentials, network failures, and malformed
-provider responses land in `errors`; healthy accounts stay in `accounts`.
+provider responses appear in `errors`; healthy accounts remain in `accounts`.
 
 ```json
 {
@@ -267,25 +201,11 @@ provider responses land in `errors`; healthy accounts stay in `accounts`.
 }
 ```
 
----
-
 ## Privacy and local data
 
-qota stores its local sidecar configuration and OAuth files under `~/.qota/` with private
+QOTA stores its local sidecar configuration and OAuth files under `~/.qota/` with private
 permissions. It never prints provider tokens, management keys, credential files, or raw
-provider responses. Nothing leaves the machine except the provider calls the sidecar makes on
-your behalf.
-
----
-
-## Distribution plan
-
-Before public release, qota should publish checksum-verified archives for macOS Apple
-Silicon, macOS Intel, Linux x86_64, Linux ARM64, and Windows x86_64. GitHub Release assets
-become the canonical install source. Homebrew and `cargo install qota --locked` follow after
-the release workflow and registry package exist.
-
----
+provider responses. Nothing leaves the machine except provider calls made through the sidecar.
 
 ## Development
 
@@ -297,8 +217,9 @@ cargo build --release
 graphify update .
 ```
 
-Built with [Ratatui](https://ratatui.rs) and [crossterm](https://github.com/crossterm-rs/crossterm).
-Quota transport by [CLIProxyAPI](https://github.com/router-for-me/CLIProxyAPI).
+Built with [Ratatui](https://github.com/ratatui/ratatui) and
+[crossterm](https://github.com/crossterm-rs/crossterm). Quota transport by
+[CLIProxyAPI](https://github.com/router-for-me/CLIProxyAPI).
 
 ## License
 
