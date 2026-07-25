@@ -5,6 +5,18 @@ edition = "2024"
 description = "Local AI quota dashboard powered by CLIProxyAPI"
 license = "MIT"
 repository = "https://github.com/pr656d/qota"
+homepage = "https://github.com/pr656d/qota"
+documentation = "https://docs.rs/qota"
+readme = "README.md"
+keywords = ["tui", "quota", "dashboard", "ai", "llm"]
+categories = ["command-line-utilities", "visualization"]
+include = [
+    "rust/**/*",
+    "Cargo.toml",
+    "Cargo.lock",
+    "LICENSE",
+    "README.md",
+]
 
 [[bin]]
 name = "qota"

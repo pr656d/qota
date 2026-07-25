@@ -94,6 +94,92 @@ q          Quit
 Mouse support includes account and provider selection, footer actions, and compact-layout
 scrolling.
 
+---
+
+## Install
+
+### Cargo (crates.io)
+
+```sh
+cargo install qota
+qota setup
+qota
+```
+
+### Homebrew (macOS / Linux)
+
+```sh
+brew install pr656d/tap/qota
+qota setup
+qota
+```
+
+### GitHub Releases (Prebuilt Binaries)
+
+Download prebuilt platform archive from [GitHub Releases](https://github.com/pr656d/qota/releases), extract `qota` binary into your `PATH`:
+
+```sh
+qota setup
+qota
+```
+
+
+
+### Source build, available now
+
+Source builds require stable Rust and Cargo. Check first:
+
+```sh
+cargo --version
+```
+
+If `cargo` is missing on macOS or Linux, install Rust with
+[rustup](https://rust-lang.org/tools/install/), then load Cargo into this shell:
+
+```sh
+curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
+source "$HOME/.cargo/env"
+```
+
+From this checkout:
+
+```sh
+cargo build --release
+./target/release/qota setup
+```
+
+`setup` opens a full-screen provider picker. Select Claude, Codex, Antigravity, or any
+combination, then press Enter. Only then does qota start provider OAuth in the browser.
+
+After OAuth succeeds:
+
+```sh
+./target/release/qota
+```
+
+To install this source build into Cargo's bin directory:
+
+```sh
+cargo install --path . --locked
+qota setup
+qota
+```
+
+Cargo installs the binary to its configured bin directory, commonly `~/.cargo/bin`. Add that
+directory to `PATH` if `qota` is not found.
+
+### What you need
+
+- a qota binary (release asset, or a source build as above);
+- an interactive terminal for the dashboard and setup;
+- internet access plus a browser for provider OAuth and the first-run sidecar download;
+- a Claude, Codex, and/or Antigravity account.
+
+You do **not** need Node.js, a provider CLI, an API key, or (with a release binary) Rust and
+Cargo. qota downloads and verifies its local sidecar during setup.
+
+---
+
 ## Commands
 
 Interactive:
