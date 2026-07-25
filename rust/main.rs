@@ -2360,6 +2360,7 @@ struct App {
     focus: Focus,
     help: bool,
     details: bool,
+    remove_confirm: Option<NavEntry>,
     status: String,
     last_refreshed: String,
     refreshing: bool,
@@ -2378,6 +2379,7 @@ impl App {
             focus: Focus::Rail,
             help: false,
             details: false,
+            remove_confirm: None,
             status,
             last_refreshed: now_clock(),
             refreshing: false,
@@ -3223,12 +3225,15 @@ fn draw_status(frame: &mut Frame, area: Rect, app: &App, focused: bool) {
 }
 
 fn footer_hints(app: &App, width: u16) -> &'static [(&'static str, &'static str)] {
-    if app.help {
+    if app.remove_confirm.is_some() {
+        &[("y / Enter", "Confirm remove"), ("n / Esc", "Cancel")]
+    } else if app.help {
         &[("Esc", "Close"), ("?", "Close")]
     } else if width < 88 {
         &[
             ("r", "Refresh"),
             ("n", "Add account"),
+            ("x", "Remove"),
             ("\u{2191}\u{2193}", "Select"),
             ("?", "Help"),
             ("q", "Quit"),
@@ -3236,6 +3241,8 @@ fn footer_hints(app: &App, width: u16) -> &'static [(&'static str, &'static str)
     } else {
         &[
             ("r", "Refresh"),
+            ("n", "Add"),
+            ("x", "Remove"),
             ("\u{2191}\u{2193}", "Select"),
             ("Tab", "Panel"),
             ("?", "Help"),
@@ -3270,6 +3277,7 @@ enum DashboardMouseAction {
     None,
     Refresh,
     Setup,
+    Remove,
     Quit,
 }
 
@@ -3326,6 +3334,8 @@ fn footer_action_at(app: &App, area: Rect, column: u16, row: u16) -> DashboardMo
         if column >= x && column < x.saturating_add(width) {
             return match *key {
                 "r" => DashboardMouseAction::Refresh,
+                "n" | "n / +" => DashboardMouseAction::Setup,
+                "x" => DashboardMouseAction::Remove,
                 "q" => DashboardMouseAction::Quit,
                 "?" => DashboardMouseAction::None,
                 _ => DashboardMouseAction::None,
@@ -3450,6 +3460,7 @@ fn draw_help(frame: &mut Frame, area: Rect) {
         ("Enter", "Open details / action"),
         ("r", "Refresh"),
         ("n / +", "Add account"),
+        ("x / d", "Remove selected provider"),
         ("?", "Help"),
         ("q", "Quit"),
         ("Click", "Select accounts and actions"),
@@ -3471,6 +3482,52 @@ fn draw_help(frame: &mut Frame, area: Rect) {
         "not estimate usage when providers omit it.",
         Style::default().fg(c_meta()),
     )));
+    frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
+}
+
+fn draw_remove_confirm(frame: &mut Frame, area: Rect, entry: &NavEntry) {
+    let modal = centered_rect(60, 50, area);
+    frame.render_widget(Clear, modal);
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(c_err()))
+        .title(Span::styled(
+            " Confirm Provider Removal ",
+            Style::default().fg(c_err()).add_modifier(Modifier::BOLD),
+        ));
+    let inner = block.inner(modal);
+    frame.render_widget(block, modal);
+    let lines = vec![
+        Line::from(vec![
+            Span::raw("Are you sure you want to remove provider "),
+            Span::styled(
+                &entry.provider,
+                Style::default().fg(c_accent()).add_modifier(Modifier::BOLD),
+            ),
+            Span::raw("?"),
+        ]),
+        Line::from(vec![
+            Span::styled("Account: ", Style::default().fg(c_faint())),
+            Span::styled(&entry.email, Style::default().fg(c_text())),
+        ]),
+        Line::from(""),
+        Line::from(Span::styled(
+            "This will delete stored credentials and state for this provider.",
+            Style::default().fg(c_meta()),
+        )),
+        Line::from(""),
+        Line::from(vec![
+            Span::styled(
+                "  [ y / Enter ] ",
+                Style::default().fg(c_err()).add_modifier(Modifier::BOLD),
+            ),
+            Span::raw("Remove provider"),
+        ]),
+        Line::from(vec![
+            Span::styled("  [ n / Esc ]   ", Style::default().fg(c_faint())),
+            Span::raw("Cancel"),
+        ]),
+    ];
     frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
 }
 
@@ -3498,23 +3555,24 @@ fn draw_dashboard(frame: &mut Frame, app: &App) {
     } else {
         1
     };
-    let footer_index = rows.len() - 1;
-    let body = rows[body_index];
+    let footer_index = body_index + 1;
 
-    let show_rail = !short && matches!(mode, LayoutMode::Wide | LayoutMode::Medium);
-    let show_status = !short && mode == LayoutMode::Wide;
-    let mut constraints = vec![];
+    let show_rail = mode != LayoutMode::Narrow && !short;
+    let show_status = mode == LayoutMode::Wide && !short;
+    let mut main_constraints = vec![];
     if show_rail {
-        constraints.push(Constraint::Length(24));
+        main_constraints.push(Constraint::Length(24));
     }
-    constraints.push(Constraint::Min(0));
+    main_constraints.push(Constraint::Min(0));
     if show_status {
-        constraints.push(Constraint::Length(34));
+        main_constraints.push(Constraint::Length(28));
     }
+
     let panels = Layout::default()
         .direction(Direction::Horizontal)
-        .constraints(constraints)
-        .split(body);
+        .constraints(main_constraints)
+        .split(rows[body_index]);
+
     let mut cursor = 0;
     if show_rail {
         draw_rail(frame, panels[cursor], app, app.focus == Focus::Rail);
@@ -3530,6 +3588,8 @@ fn draw_dashboard(frame: &mut Frame, app: &App) {
     draw_footer(frame, rows[footer_index], app);
     if app.help {
         draw_help(frame, area);
+    } else if let Some(entry) = &app.remove_confirm {
+        draw_remove_confirm(frame, area, entry);
     }
 }
 
@@ -3585,6 +3645,105 @@ fn dashboard(config_path: PathBuf, override_interval: Option<u64>) -> Result<()>
     )?;
     terminal.show_cursor()?;
     result
+}
+
+fn management_request_delete(
+    client: &Client,
+    cpa: &CpaConfig,
+    provider: &str,
+    account_label: &str,
+) -> Result<Value> {
+    let url = format!(
+        "{}{MANAGEMENT_PATH}/auth-files?name={}&provider={}",
+        cpa.url, account_label, provider
+    );
+    let request = client.delete(url).bearer_auth(&cpa.management_key);
+    request_json(client, "cliproxyapi", request)
+}
+
+fn remove_provider_account(config_path: &Path, provider: &str, account_label: &str) -> Result<()> {
+    if let (Ok(cpa), Ok(client)) = (read_cpa_config(config_path), client(5000)) {
+        let _ = management_request_delete(&client, &cpa, provider, account_label);
+    }
+    if let Some(parent) = config_path.parent() {
+        let auth_dir = parent.join("auth");
+        if auth_dir.is_dir()
+            && let Ok(entries) = fs::read_dir(&auth_dir)
+        {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if !path.is_file() {
+                    continue;
+                }
+                let filename = path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("")
+                    .to_lowercase();
+                let prov_lower = provider.to_lowercase();
+                let alt_prov = match prov_lower.as_str() {
+                    "claude" => "anthropic",
+                    "antigravity" => "gemini",
+                    "codex" => "openai",
+                    _ => &prov_lower,
+                };
+                let filename_matches =
+                    filename.contains(&prov_lower) || filename.contains(alt_prov);
+                let content_matches = if let Ok(content) = fs::read_to_string(&path) {
+                    if let Ok(val) = serde_json::from_str::<Value>(&content) {
+                        let p = val
+                            .get("provider")
+                            .or_else(|| val.get("type"))
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_lowercase();
+                        let email = val
+                            .get("email")
+                            .or_else(|| val.get("label"))
+                            .or_else(|| val.get("account"))
+                            .and_then(Value::as_str)
+                            .unwrap_or("");
+                        let id = val
+                            .get("auth_index")
+                            .or_else(|| val.get("id"))
+                            .and_then(Value::as_str)
+                            .unwrap_or("");
+                        (p == prov_lower || p == alt_prov || p.is_empty())
+                            && (account_label.is_empty()
+                                || email == account_label
+                                || id == account_label
+                                || filename_matches)
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                };
+                if filename_matches || content_matches {
+                    let _ = fs::remove_file(&path);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn remove_provider_from_app(app: &mut App, provider: &str, email: &str) {
+    app.entries
+        .retain(|e| !(e.provider == provider && (email.is_empty() || e.email == email)));
+    if let Some(report) = &mut app.report {
+        report.accounts.retain(|a| {
+            !(a.provider == provider
+                && (email.is_empty() || a.account_label == email || a.account_id == email))
+        });
+        report.errors.retain(|e| {
+            !(e.provider == provider
+                && (email.is_empty() || e.account_label == email || e.account_id == email))
+        });
+    }
+    if app.selected >= app.entries.len() {
+        app.selected = app.entries.len().saturating_sub(1);
+    }
 }
 
 /// Runs setup/OAuth, makes the dashboard return explicit, then refreshes quota.
@@ -3670,10 +3829,47 @@ fn run_dashboard(
                     refresh_dashboard(app, config_path, sender);
                 }
                 DashboardMouseAction::Setup => run_add_account(terminal, app, config_path, sender)?,
+                DashboardMouseAction::Remove => {
+                    if let Some(entry) = app.selected_entry() {
+                        app.remove_confirm = Some(entry.clone());
+                    } else {
+                        app.status = "No provider selected".to_string();
+                    }
+                }
                 DashboardMouseAction::Quit => break,
             },
             Event::Key(key) => {
                 if key.kind != KeyEventKind::Press {
+                    continue;
+                }
+                if let Some(entry) = app.remove_confirm.clone() {
+                    match key.code {
+                        KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Enter => {
+                            app.remove_confirm = None;
+                            match remove_provider_account(
+                                config_path,
+                                &entry.provider,
+                                &entry.email,
+                            ) {
+                                Ok(_) => {
+                                    remove_provider_from_app(app, &entry.provider, &entry.email);
+                                    app.status = format!("Removed provider '{}'", entry.provider);
+                                    app.flash = true;
+                                    app.refresh_failed = false;
+                                    refresh_dashboard(app, config_path, sender);
+                                }
+                                Err(error) => {
+                                    app.status = format!("Failed to remove provider: {error}");
+                                    app.refresh_failed = true;
+                                }
+                            }
+                        }
+                        KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => {
+                            app.remove_confirm = None;
+                            app.status = "Provider removal cancelled".to_string();
+                        }
+                        _ => {}
+                    }
                     continue;
                 }
                 if app.help {
@@ -3694,6 +3890,13 @@ fn run_dashboard(
                     }
                     KeyCode::Char('n') | KeyCode::Char('+') => {
                         run_add_account(terminal, app, config_path, sender)?
+                    }
+                    KeyCode::Char('x') | KeyCode::Char('d') | KeyCode::Delete => {
+                        if let Some(entry) = app.selected_entry() {
+                            app.remove_confirm = Some(entry.clone());
+                        } else {
+                            app.status = "No provider selected".to_string();
+                        }
                     }
                     KeyCode::Down => {
                         if short {
@@ -4310,13 +4513,21 @@ mod tests {
         let default_stored = json!({
             "managementKey": "secret123"
         });
-        fs::write(&default_config_path, serde_json::to_vec(&default_stored).unwrap()).unwrap();
+        fs::write(
+            &default_config_path,
+            serde_json::to_vec(&default_stored).unwrap(),
+        )
+        .unwrap();
 
         let custom_stored = json!({
             "managementKey": "secret123",
             "refreshInterval": 30
         });
-        fs::write(&custom_config_path, serde_json::to_vec(&custom_stored).unwrap()).unwrap();
+        fs::write(
+            &custom_config_path,
+            serde_json::to_vec(&custom_stored).unwrap(),
+        )
+        .unwrap();
 
         let default_cpa = read_cpa_config(&default_config_path).unwrap();
         assert_eq!(default_cpa.refresh_interval, 60);
@@ -4324,5 +4535,117 @@ mod tests {
         let custom_cpa = read_cpa_config(&custom_config_path).unwrap();
         assert_eq!(custom_cpa.refresh_interval, 30);
     }
-}
 
+    #[test]
+    fn remove_provider_confirmation_dialog_renders_and_toggles_hints() {
+        let mut app = App::new(None, "loaded".into());
+        let entry = NavEntry {
+            provider: "claude".into(),
+            email: "user@example.com".into(),
+            health: Health::Live,
+            snapshot: None,
+            error: None,
+        };
+        app.entries = vec![entry.clone()];
+        app.remove_confirm = Some(entry);
+
+        let hints = footer_hints(&app, 120);
+        assert!(hints.contains(&("y / Enter", "Confirm remove")));
+        assert!(hints.contains(&("n / Esc", "Cancel")));
+
+        let backend = TestBackend::new(100, 30);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal.draw(|frame| draw_dashboard(frame, &app)).unwrap();
+        let output = terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect::<String>();
+
+        assert!(output.contains("Confirm Provider Removal"));
+        assert!(output.contains("claude"));
+        assert!(output.contains("user@example.com"));
+        assert!(output.contains("Remove provider"));
+    }
+
+    #[test]
+    fn remove_provider_account_deletes_auth_file_from_disk() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let config_path = temp_dir.path().join("config.json");
+        let auth_dir = temp_dir.path().join("auth");
+        fs::create_dir_all(&auth_dir).unwrap();
+
+        let claude_auth_file = auth_dir.join("claude.json");
+        let codex_auth_file = auth_dir.join("codex.json");
+
+        fs::write(
+            &claude_auth_file,
+            json!({"provider": "claude", "email": "claude@example.com"}).to_string(),
+        )
+        .unwrap();
+        fs::write(
+            &codex_auth_file,
+            json!({"provider": "codex", "email": "codex@example.com"}).to_string(),
+        )
+        .unwrap();
+
+        assert!(claude_auth_file.exists());
+        assert!(codex_auth_file.exists());
+
+        remove_provider_account(&config_path, "claude", "claude@example.com").unwrap();
+
+        assert!(!claude_auth_file.exists());
+        assert!(codex_auth_file.exists());
+    }
+
+    #[test]
+    fn remove_provider_from_app_clears_entries_and_report_state() {
+        let mut app = App::new(None, "loaded".into());
+        app.entries = vec![
+            NavEntry {
+                provider: "claude".into(),
+                email: "c@example.com".into(),
+                health: Health::Live,
+                snapshot: Some(0),
+                error: None,
+            },
+            NavEntry {
+                provider: "codex".into(),
+                email: "cx@example.com".into(),
+                health: Health::Live,
+                snapshot: Some(1),
+                error: None,
+            },
+        ];
+        app.report = Some(UsageReport {
+            version: 1,
+            generated_at: now(),
+            accounts: vec![
+                AccountSnapshot {
+                    provider: "claude".into(),
+                    account_id: "c1".into(),
+                    account_label: "c@example.com".into(),
+                    fetched_at: now(),
+                    windows: vec![],
+                },
+                AccountSnapshot {
+                    provider: "codex".into(),
+                    account_id: "cx1".into(),
+                    account_label: "cx@example.com".into(),
+                    fetched_at: now(),
+                    windows: vec![],
+                },
+            ],
+            errors: vec![],
+        });
+
+        remove_provider_from_app(&mut app, "claude", "c@example.com");
+
+        assert_eq!(app.entries.len(), 1);
+        assert_eq!(app.entries[0].provider, "codex");
+        assert_eq!(app.report.as_ref().unwrap().accounts.len(), 1);
+        assert_eq!(app.report.as_ref().unwrap().accounts[0].provider, "codex");
+    }
+}
