@@ -119,6 +119,13 @@ qota poll --interval 60 --background
 `list --json` writes one versioned report to stdout. `poll` atomically writes the same report
 to `~/.podium/usage.json`.
 
+### Agent Skill
+
+To enable AI agents to check live provider quota headroom and subscription status, use the reusable QOTA skill:
+
+- **Skill Specification**: [`skills/qota/SKILL.md`](skills/qota/SKILL.md)
+- **Registration**: Copy or symlink `skills/qota/` into your agent skills directory (e.g. `~/.claude/skills/qota`, `~/.gemini/config/skills/qota`, `~/.codex/skills/qota`, or `.agents/skills/qota`).
+
 For scripts, select OAuth providers without opening the picker:
 
 ```sh
