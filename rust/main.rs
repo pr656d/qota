@@ -110,6 +110,9 @@ enum Commands {
         #[arg(long, default_value_t = 15_000)]
         timeout: u64,
     },
+    /// Upgrade qota executable to the latest release
+    #[command(alias = "update")]
+    Upgrade,
 }
 
 #[derive(Debug, Error)]
@@ -4006,6 +4009,59 @@ fn run_background_poll(args: &Commands) -> Result<()> {
     Ok(())
 }
 
+fn is_newer_version(current: &str, latest: &str) -> bool {
+    let current_clean = current.trim_start_matches(|c: char| c == 'v' || c == 'V');
+    let latest_clean = latest.trim_start_matches(|c: char| c == 'v' || c == 'V');
+
+    match self_update::version::bump_is_greater(current_clean, latest_clean) {
+        Ok(is_greater) => is_greater,
+        Err(_) => latest_clean != current_clean,
+    }
+}
+
+fn run_upgrade() -> Result<()> {
+    let current_version = env!("CARGO_PKG_VERSION");
+    println!("Current version: {current_version}");
+
+    let updater = self_update::backends::github::Update::configure()
+        .repo_owner("pr656d")
+        .repo_name("qota")
+        .bin_name("qota")
+        .show_download_progress(true)
+        .current_version(current_version)
+        .build()
+        .context("Failed to configure updater")?;
+
+    let latest_release = updater.get_latest_release();
+    match latest_release {
+        Ok(release) => {
+            let latest_version = release.version.trim_start_matches(|c: char| c == 'v' || c == 'V');
+            println!("Latest version: {}", release.version);
+
+            if !is_newer_version(current_version, latest_version) {
+                println!("qota is already up to date ({current_version}).");
+                return Ok(());
+            }
+
+            println!("Upgrading qota from {current_version} to {}...", release.version);
+            let status = updater.update().context("Failed to update executable")?;
+            match status {
+                self_update::Status::Updated(ver) => {
+                    println!("Successfully upgraded qota to version {ver}!");
+                }
+                self_update::Status::UpToDate(ver) => {
+                    println!("qota is already up to date ({ver}).");
+                }
+            }
+        }
+        Err(err) => {
+            println!("Could not fetch latest release info: {err}");
+            bail!("Upgrade failed: {err}");
+        }
+    }
+    Ok(())
+}
+
 fn main() -> Result<()> {
     let cli = Cli::parse();
     match cli.command {
@@ -4062,6 +4118,7 @@ fn main() -> Result<()> {
             output_path(output)?,
             timeout,
         ),
+        Some(Commands::Upgrade) => run_upgrade(),
     }
 }
 
@@ -4534,6 +4591,18 @@ mod tests {
 
         let custom_cpa = read_cpa_config(&custom_config_path).unwrap();
         assert_eq!(custom_cpa.refresh_interval, 30);
+    }
+    #[test]
+    fn test_is_newer_version() {
+        assert!(!is_newer_version("0.2.0", "0.2.0"));
+        assert!(!is_newer_version("0.2.0", "v0.2.0"));
+        assert!(!is_newer_version("0.2.0", "0.1.9"));
+        assert!(!is_newer_version("0.2.0", "v0.1.9"));
+
+        assert!(is_newer_version("0.2.0", "0.2.1"));
+        assert!(is_newer_version("0.2.0", "v0.2.1"));
+        assert!(is_newer_version("0.2.0", "0.3.0"));
+        assert!(is_newer_version("0.2.0", "v1.0.0"));
     }
 
     #[test]
