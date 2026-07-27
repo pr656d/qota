@@ -113,6 +113,14 @@ enum Commands {
     /// Upgrade qota executable to the latest release
     #[command(alias = "update")]
     Upgrade,
+    /// Check status and health of daemon and accounts
+    #[command(alias = "health")]
+    Status {
+        #[arg(long)]
+        json: bool,
+        #[arg(long)]
+        config: Option<PathBuf>,
+    },
 }
 
 #[derive(Debug, Error)]
@@ -820,9 +828,15 @@ fn collect_usage(
     {
         bail!("--provider must be claude, codex, or antigravity");
     }
+    if !sidecar_running() {
+        bail!("cliproxyapi daemon is not running on 127.0.0.1:8317; run qota setup");
+    }
     let client = client(timeout_ms)?;
     let mut accounts =
         normalize_accounts(management_request(&client, config, "/auth-files", None)?)?;
+    if accounts.is_empty() {
+        bail!("no accounts configured in cliproxyapi; run qota setup");
+    }
     if let Some(provider) = provider {
         accounts.retain(|account| account.provider == provider);
     }
@@ -2034,15 +2048,130 @@ fn cpa_paths(cpa: &CpaConfig) -> Result<(&Path, &Path)> {
     ))
 }
 
+fn launchagent_plist_path() -> Result<PathBuf> {
+    let home = env::var_os("HOME")
+        .map(PathBuf::from)
+        .ok_or_else(|| anyhow!("HOME environment variable not set"))?;
+    Ok(home
+        .join("Library")
+        .join("LaunchAgents")
+        .join("com.qota.cliproxyapi.plist"))
+}
+
+#[cfg(target_os = "macos")]
+fn register_launchd_service(binary: &Path, cpa_path: &Path) -> Result<PathBuf> {
+    let plist_path = launchagent_plist_path()?;
+    if let Some(parent) = plist_path.parent() {
+        fs::create_dir_all(parent).context("create LaunchAgents directory")?;
+    }
+    let home = env::var_os("HOME")
+        .map(PathBuf::from)
+        .ok_or_else(|| anyhow!("HOME environment variable not set"))?;
+    let log_path = home.join(".qota").join("cliproxyapi.log");
+
+    let plist_content = format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.qota.cliproxyapi</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>{}</string>
+        <string>-config</string>
+        <string>{}</string>
+    </array>
+    <key>RunAtLoad</key>
+    <true/>
+    <key>KeepAlive</key>
+    <true/>
+    <key>StandardOutPath</key>
+    <string>{}</string>
+    <key>StandardErrorPath</key>
+    <string>{}</string>
+</dict>
+</plist>
+"#,
+        binary.display(),
+        cpa_path.display(),
+        log_path.display(),
+        log_path.display()
+    );
+
+    let needs_write = match fs::read_to_string(&plist_path) {
+        Ok(existing) => existing != plist_content,
+        Err(_) => true,
+    };
+
+    if needs_write {
+        fs::write(&plist_path, plist_content.as_bytes()).context("write launchd plist")?;
+    }
+
+    let _ = ProcessCommand::new("launchctl")
+        .args(["unload", plist_path.to_str().unwrap()])
+        .output();
+
+    let status = ProcessCommand::new("launchctl")
+        .args(["load", "-w", plist_path.to_str().unwrap()])
+        .status();
+
+    match status {
+        Ok(s) if s.success() => Ok(plist_path),
+        Ok(s) => bail!("launchctl load failed with status {s}"),
+        Err(e) => bail!("failed to run launchctl: {e}"),
+    }
+}
+
 fn finish_setup(cpa: &CpaConfig) -> Result<String> {
     let (binary, cpa_path) = cpa_paths(cpa)?;
-    if sidecar_running() {
-        Ok("CLIProxyAPI already running. Qota is ready.".to_string())
-    } else {
-        Ok(format!(
-            "CLIProxyAPI started ({}). Qota is ready.",
-            start_cpa(binary, cpa_path)?
-        ))
+    #[cfg(target_os = "macos")]
+    {
+        match register_launchd_service(binary, cpa_path) {
+            Ok(plist_path) => {
+                let start = std::time::Instant::now();
+                while start.elapsed() < Duration::from_secs(3) {
+                    if sidecar_running() {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+                if sidecar_running() {
+                    Ok(format!(
+                        "Registered launchd LaunchAgent ({}) and CLIProxyAPI is running. Qota is ready.",
+                        plist_path.display()
+                    ))
+                } else {
+                    Ok(format!(
+                        "Registered launchd LaunchAgent ({}), waiting for CLIProxyAPI. Qota is ready.",
+                        plist_path.display()
+                    ))
+                }
+            }
+            Err(err) => {
+                if sidecar_running() {
+                    Ok(format!(
+                        "CLIProxyAPI running (LaunchAgent registration warning: {err}). Qota is ready."
+                    ))
+                } else {
+                    Ok(format!(
+                        "CLIProxyAPI started ({}) (LaunchAgent registration warning: {err}). Qota is ready.",
+                        start_cpa(binary, cpa_path)?
+                    ))
+                }
+            }
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        if sidecar_running() {
+            Ok("CLIProxyAPI already running. Qota is ready.".to_string())
+        } else {
+            Ok(format!(
+                "CLIProxyAPI started ({}). Qota is ready.",
+                start_cpa(binary, cpa_path)?
+            ))
+        }
     }
 }
 
@@ -4010,8 +4139,8 @@ fn run_background_poll(args: &Commands) -> Result<()> {
 }
 
 fn is_newer_version(current: &str, latest: &str) -> bool {
-    let current_clean = current.trim_start_matches(|c: char| c == 'v' || c == 'V');
-    let latest_clean = latest.trim_start_matches(|c: char| c == 'v' || c == 'V');
+    let current_clean = current.trim_start_matches(['v', 'V']);
+    let latest_clean = latest.trim_start_matches(['v', 'V']);
 
     match self_update::version::bump_is_greater(current_clean, latest_clean) {
         Ok(is_greater) => is_greater,
@@ -4035,7 +4164,7 @@ fn run_upgrade() -> Result<()> {
     let latest_release = updater.get_latest_release();
     match latest_release {
         Ok(release) => {
-            let latest_version = release.version.trim_start_matches(|c: char| c == 'v' || c == 'V');
+            let latest_version = release.version.trim_start_matches(['v', 'V']);
             println!("Latest version: {}", release.version);
 
             if !is_newer_version(current_version, latest_version) {
@@ -4043,7 +4172,10 @@ fn run_upgrade() -> Result<()> {
                 return Ok(());
             }
 
-            println!("Upgrading qota from {current_version} to {}...", release.version);
+            println!(
+                "Upgrading qota from {current_version} to {}...",
+                release.version
+            );
             let status = updater.update().context("Failed to update executable")?;
             match status {
                 self_update::Status::Updated(ver) => {
@@ -4119,7 +4251,171 @@ fn main() -> Result<()> {
             timeout,
         ),
         Some(Commands::Upgrade) => run_upgrade(),
+        Some(Commands::Status { json, config }) => {
+            let report = check_health(config.as_deref())?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                print!("{}", human_health_report(&report));
+            }
+            Ok(())
+        }
     }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct HealthReport {
+    status: String,
+    daemon_running: bool,
+    launchagent_installed: bool,
+    accounts_configured: usize,
+    message: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cpa_binary: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cpa_config_path: Option<String>,
+}
+
+fn check_health(config_path_arg: Option<&Path>) -> Result<HealthReport> {
+    let plist_installed = launchagent_plist_path().is_ok_and(|p| p.exists());
+    let daemon_up = sidecar_running();
+
+    let config_res =
+        config_path(config_path_arg.map(PathBuf::from)).and_then(|path| read_cpa_config(&path));
+
+    let cpa = match config_res {
+        Ok(cpa) => cpa,
+        Err(_) => {
+            let (status, msg) = if daemon_up {
+                (
+                    "not_configured".to_string(),
+                    "cliproxyapi daemon is running but qota config file is missing; run qota setup"
+                        .to_string(),
+                )
+            } else {
+                (
+                    "daemon_down".to_string(),
+                    "cliproxyapi daemon is not running on 127.0.0.1:8317 and qota is not configured; run qota setup".to_string(),
+                )
+            };
+            return Ok(HealthReport {
+                status,
+                daemon_running: daemon_up,
+                launchagent_installed: plist_installed,
+                accounts_configured: 0,
+                message: msg,
+                cpa_binary: None,
+                cpa_config_path: None,
+            });
+        }
+    };
+
+    let cpa_binary = cpa.binary.as_ref().map(|p| p.display().to_string());
+    let cpa_config_path = cpa
+        .cpa_config_path
+        .as_ref()
+        .map(|p| p.display().to_string());
+
+    if !daemon_up {
+        return Ok(HealthReport {
+            status: "daemon_down".to_string(),
+            daemon_running: false,
+            launchagent_installed: plist_installed,
+            accounts_configured: 0,
+            message: "cliproxyapi daemon is not running on 127.0.0.1:8317; run qota setup"
+                .to_string(),
+            cpa_binary,
+            cpa_config_path,
+        });
+    }
+
+    let client_res = client(5_000);
+    let accounts_res = match client_res {
+        Ok(ref client) => {
+            management_request(client, &cpa, "/auth-files", None).and_then(normalize_accounts)
+        }
+        Err(e) => Err(e),
+    };
+
+    match accounts_res {
+        Ok(accounts) => {
+            let count = accounts.len();
+            if count == 0 {
+                Ok(HealthReport {
+                    status: "no_accounts".to_string(),
+                    daemon_running: true,
+                    launchagent_installed: plist_installed,
+                    accounts_configured: 0,
+                    message: "cliproxyapi daemon is running, but no accounts are configured; run qota setup".to_string(),
+                    cpa_binary,
+                    cpa_config_path,
+                })
+            } else {
+                Ok(HealthReport {
+                    status: "healthy".to_string(),
+                    daemon_running: true,
+                    launchagent_installed: plist_installed,
+                    accounts_configured: count,
+                    message: format!(
+                        "cliproxyapi daemon is running, {count} account(s) configured"
+                    ),
+                    cpa_binary,
+                    cpa_config_path,
+                })
+            }
+        }
+        Err(e) => Ok(HealthReport {
+            status: "daemon_error".to_string(),
+            daemon_running: true,
+            launchagent_installed: plist_installed,
+            accounts_configured: 0,
+            message: format!(
+                "cliproxyapi daemon is responding on 127.0.0.1:8317 but management request failed: {e}"
+            ),
+            cpa_binary,
+            cpa_config_path,
+        }),
+    }
+}
+
+fn human_health_report(report: &HealthReport) -> String {
+    let mut out = String::new();
+    out.push_str("QOTA Health Check\n");
+    out.push_str("-----------------\n");
+    out.push_str(&format!("Status: {} ({})\n", report.status, report.message));
+    out.push_str(&format!(
+        "Daemon: {}\n",
+        if report.daemon_running {
+            "Running (127.0.0.1:8317)"
+        } else {
+            "Not running (127.0.0.1:8317)"
+        }
+    ));
+    if cfg!(target_os = "macos") {
+        out.push_str(&format!(
+            "LaunchAgent: {}\n",
+            if report.launchagent_installed {
+                "Installed (~/Library/LaunchAgents/com.qota.cliproxyapi.plist)"
+            } else {
+                "Not installed (run qota setup to register)"
+            }
+        ));
+    }
+    out.push_str(&format!(
+        "Accounts: {}\n",
+        if !report.daemon_running {
+            "Unknown (daemon down)".to_string()
+        } else {
+            format!("{} configured", report.accounts_configured)
+        }
+    ));
+    if let Some(ref binary) = report.cpa_binary {
+        out.push_str(&format!("Binary: {binary}\n"));
+    }
+    if let Some(ref config) = report.cpa_config_path {
+        out.push_str(&format!("Config: {config}\n"));
+    }
+    out
 }
 
 #[cfg(test)]
@@ -4716,5 +5012,31 @@ mod tests {
         assert_eq!(app.entries[0].provider, "codex");
         assert_eq!(app.report.as_ref().unwrap().accounts.len(), 1);
         assert_eq!(app.report.as_ref().unwrap().accounts[0].provider, "codex");
+    }
+
+    #[test]
+    fn launchagent_path_ends_with_plist() {
+        let path = launchagent_plist_path().unwrap();
+        assert!(
+            path.to_string_lossy()
+                .ends_with("com.qota.cliproxyapi.plist")
+        );
+    }
+
+    #[test]
+    fn formats_human_health_report() {
+        let report = HealthReport {
+            status: "healthy".into(),
+            daemon_running: true,
+            launchagent_installed: true,
+            accounts_configured: 2,
+            message: "daemon up".into(),
+            cpa_binary: Some("/path/to/bin".into()),
+            cpa_config_path: Some("/path/to/cfg".into()),
+        };
+        let formatted = human_health_report(&report);
+        assert!(formatted.contains("Status: healthy"));
+        assert!(formatted.contains("Running (127.0.0.1:8317)"));
+        assert!(formatted.contains("2 configured"));
     }
 }
