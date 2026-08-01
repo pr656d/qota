@@ -2944,8 +2944,10 @@ fn codex_compact_lines(entry: &NavEntry, snapshot: &AccountSnapshot) -> Vec<Line
 fn quota_card_rects(area: Rect, count: usize) -> Vec<Rect> {
     // Cards hold five content rows plus borders. Keep multi-window Claude and
     // Codex cards compact instead of stretching each to the panel bottom.
-    let card_area = Rect::new(area.x, area.y, area.width, area.height.min(7));
+    // Horizontal rows share a 7-row band; stacked cards each need their own
+    // 7 rows so the reset row is never clipped.
     if count > 1 && area.width >= 82 {
+        let card_area = Rect::new(area.x, area.y, area.width, area.height.min(7));
         let constraints: Vec<Constraint> = (0..count)
             .map(|_| Constraint::Ratio(1, count as u32))
             .collect();
@@ -2964,6 +2966,12 @@ fn quota_card_rects(area: Rect, count: usize) -> Vec<Rect> {
             })
             .collect()
     } else {
+        let card_area = Rect::new(
+            area.x,
+            area.y,
+            area.width,
+            area.height.min(count as u16 * 7),
+        );
         let constraints: Vec<Constraint> = (0..count).map(|_| Constraint::Length(7)).collect();
         Layout::default()
             .direction(Direction::Vertical)
@@ -4456,6 +4464,34 @@ mod tests {
         );
         assert_eq!(windows[0].percent_used, Some(14.0));
         assert_eq!(windows[1].remaining_percent, Some(59.0));
+        assert_eq!(
+            windows[0].resets_at.as_deref(),
+            Some("2026-07-23T12:00:00.000Z")
+        );
+        assert_eq!(
+            windows[1].resets_at.as_deref(),
+            Some("2026-07-29T12:00:00.000Z")
+        );
+        assert_eq!(
+            windows[2].resets_at.as_deref(),
+            Some("2026-07-29T12:00:00.000Z")
+        );
+    }
+
+    #[test]
+    fn claude_windows_preserve_missing_or_invalid_reset_times() {
+        let windows = parse_claude_usage(&json!({
+            "five_hour": {"utilization": 10},
+            "seven_day": {"utilization": 20, "resets_at": "not-a-timestamp"},
+            "seven_day_sonnet": {"utilization": 5, "resets_at": "2026-07-29T12:00:00Z"}
+        }));
+        assert_eq!(windows.len(), 3);
+        assert_eq!(windows[0].resets_at, None);
+        assert_eq!(windows[1].resets_at, None);
+        assert_eq!(
+            windows[2].resets_at.as_deref(),
+            Some("2026-07-29T12:00:00.000Z")
+        );
     }
 
     #[test]
@@ -4706,6 +4742,91 @@ mod tests {
         let cards = quota_card_rects(Rect::new(0, 0, 100, 20), 2);
         assert_eq!(cards.len(), 2);
         assert!(cards.iter().all(|card| card.height == 7));
+    }
+
+    #[test]
+    fn stacked_multi_window_cards_keep_full_height() {
+        let cards = quota_card_rects(Rect::new(0, 0, 60, 20), 2);
+        assert_eq!(cards.len(), 2);
+        assert!(cards.iter().all(|card| card.height == 7));
+        assert_eq!(cards[0].y, 0);
+        assert_eq!(cards[1].y, 7);
+    }
+
+    #[test]
+    fn claude_dashboard_renders_reset_time_in_local_time() {
+        let backend = TestBackend::new(120, 30);
+        let mut terminal = Terminal::new(backend).unwrap();
+        let report = UsageReport {
+            version: 1,
+            generated_at: now(),
+            accounts: vec![AccountSnapshot {
+                provider: "claude".into(),
+                account_id: "acct".into(),
+                account_label: "acct".into(),
+                fetched_at: now(),
+                windows: vec![
+                    quota_window(
+                        "5h",
+                        "5 hour",
+                        None,
+                        vec![],
+                        None,
+                        Some(28.0),
+                        Some("2026-08-01T23:50:00.418Z".into()),
+                    ),
+                    quota_window(
+                        "7d",
+                        "7 day",
+                        None,
+                        vec![],
+                        None,
+                        Some(78.0),
+                        Some("2026-08-04T10:00:00.418Z".into()),
+                    ),
+                ],
+            }],
+            errors: vec![],
+        };
+        let app = App::new(Some(report), "loaded".into());
+        terminal.draw(|frame| draw_dashboard(frame, &app)).unwrap();
+        let output = terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect::<String>();
+        assert!(output.contains("\u{27f3} Resets"));
+        assert!(output.contains("5 hour rolling window"));
+        assert!(output.contains("7 day rolling window"));
+    }
+
+    #[test]
+    fn claude_human_report_renders_local_reset_time() {
+        let report = UsageReport {
+            version: 1,
+            generated_at: now(),
+            accounts: vec![AccountSnapshot {
+                provider: "claude".into(),
+                account_id: "acct".into(),
+                account_label: "acct".into(),
+                fetched_at: now(),
+                windows: vec![quota_window(
+                    "7d",
+                    "7 day",
+                    None,
+                    vec![],
+                    None,
+                    Some(78.0),
+                    Some("2026-08-04T10:00:00.418Z".into()),
+                )],
+            }],
+            errors: vec![],
+        };
+        let output = human_report(&report);
+        assert!(output.contains("7 day: 78% used; resets "));
+        assert!(!output.contains("resets unknown"));
     }
 
     #[test]
