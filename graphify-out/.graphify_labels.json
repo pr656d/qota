@@ -1,11 +1,1 @@
-{
-  "0": "Login and File IO",
-  "1": "Terminal Dashboard UI",
-  "2": "Provider Quota Models",
-  "3": "Dashboard Layout",
-  "4": "Usage API Client",
-  "5": "Project Overview Docs",
-  "6": "Routing Spec",
-  "7": "Provider Setup Picker",
-  "8": "Router Script"
-}
+{"0": "TUI Rendering & Layout Styling", "1": "Network & HTTP Transport Utilities", "2": "Account Data Models & Quota Snapshots", "3": "App Terminal Event Loop & Navigation", "4": "CLI Command Dispatch & Entrypoint", "5": "TUI Account Header & Status Lines", "6": "Orchestration & Quota Decision Routing", "7": "Mouse Event Handling & Setup Picker", "8": "QOTA Architecture & Overview Documentation", "9": "OAuth Sidecar Process Transport", "10": "CI Release Workflow & Packaging", "11": "Agent Guidelines & Safety Rules", "12": "Homebrew Package Formula", "13": "QOTA Router Script Entrypoint", "14": "JSON Schema & JQ Parsing Recipes"}
